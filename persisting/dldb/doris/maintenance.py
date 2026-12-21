@@ -1,16 +1,17 @@
 from __future__ import annotations
 
+import re
+import time
 from dataclasses import dataclass
 from datetime import timedelta
-import time
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import pandas as pd
 import pyarrow as pa
-
 from dldb.doris.catalog import DorisCatalog, DorisSchemaRecord
 from dldb.doris.client import DorisClient, quote_ident
 from dldb.doris.dialect import transpile_predicate_to_doris
+from dldb.doris.dml import reject_doris_partition_arg
 from dldb.doris.reader import (
     STRONG_READ_WITH_TOPN_HINT,
     _projected_schema,
@@ -21,12 +22,27 @@ from dldb.doris.schema import index_identifier_for_column
 from dldb.instrumentation import run_debug_step
 from dldb.table import (
     IndexCoverage,
-    PartitionStatus,
-    _coerce_table_statistics,
     _reject_fts_partition,
 )
 
-INTERNAL_INDEX_NAMES = {"idx___dldb_bucket"}
+_SIZE_UNIT_MULTIPLIERS: Dict[str, float] = {
+    "": 1.0,
+    "B": 1.0,
+    "KB": 1024.0,
+    "K": 1024.0,
+    "KIB": 1024.0,
+    "MB": 1024.0**2,
+    "M": 1024.0**2,
+    "MIB": 1024.0**2,
+    "GB": 1024.0**3,
+    "G": 1024.0**3,
+    "GIB": 1024.0**3,
+    "TB": 1024.0**4,
+    "T": 1024.0**4,
+    "TIB": 1024.0**4,
+    "PB": 1024.0**5,
+}
+_SIZE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]*)\s*$")
 
 
 @dataclass(frozen=True)
@@ -36,13 +52,54 @@ class DorisIndexConfig:
     columns: List[str]
 
 
-@dataclass(frozen=True)
-class DorisCleanupStats:
-    old_versions: int = 0
-    bytes_removed: int = 0
+def parse_doris_byte_size(raw: Any) -> int:
+    if raw is None:
+        return 0
+    if isinstance(raw, (int, float)):
+        return max(0, int(raw))
+    text = str(raw).strip()
+    if not text:
+        return 0
+    m = _SIZE_RE.match(text)
+    if not m:
+        return 0
+    num = float(m.group(1))
+    unit = m.group(2).upper()
+    mult = _SIZE_UNIT_MULTIPLIERS.get(unit)
+    if mult is None:
+        return 0
+    return max(0, int(round(num * mult)))
 
 
 def _wait_for_schema_change(
+    client: DorisClient,
+    table_name: str,
+    *,
+    timeout_s: float = 60.0,
+) -> Optional[str]:
+    deadline = time.monotonic() + max(1.0, timeout_s)
+    escaped_tbl = table_name.replace("'", "''")
+    sql = (
+        f"SHOW ALTER TABLE COLUMN WHERE TableName = '{escaped_tbl}' "
+        f"ORDER BY CreateTime DESC LIMIT 1"
+    )
+    while time.monotonic() < deadline:
+        rows = client.query_dicts(sql)
+        if not rows:
+            return None
+        state = str(rows[0].get("State", "")).upper()
+        job_id = str(rows[0].get("JobId", ""))
+        if state == "FINISHED":
+            return job_id
+        if state == "CANCELLED":
+            raise RuntimeError(
+                f"Doris SCHEMA_CHANGE cancelled on {table_name}: {rows[0].get('Msg')}"
+            )
+        time.sleep(0.05)
+    raise TimeoutError(f"Timed out waiting for Doris SCHEMA_CHANGE on {table_name}")
+
+
+def _wait_for_build_index(
     client: DorisClient,
     table_name: str,
     *,
@@ -51,7 +108,7 @@ def _wait_for_schema_change(
     deadline = time.monotonic() + max(1.0, timeout_s)
     escaped_tbl = table_name.replace("'", "''")
     sql = (
-        f"SHOW ALTER TABLE COLUMN WHERE TableName = '{escaped_tbl}' "
+        f"SHOW BUILD INDEX WHERE TableName = '{escaped_tbl}' "
         f"ORDER BY CreateTime DESC LIMIT 1"
     )
     while time.monotonic() < deadline:
@@ -63,10 +120,40 @@ def _wait_for_schema_change(
             return
         if state == "CANCELLED":
             raise RuntimeError(
-                f"Doris SCHEMA_CHANGE cancelled on {table_name}: {rows[0].get('Msg')}"
+                f"Doris BUILD INDEX cancelled on {table_name}: {rows[0].get('Msg')}"
             )
         time.sleep(0.05)
-    raise TimeoutError(f"Timed out waiting for Doris SCHEMA_CHANGE on {table_name}")
+    raise TimeoutError(f"Timed out waiting for Doris BUILD INDEX on {table_name}")
+
+
+def _ensure_historical_index_built(
+    client: DorisClient,
+    table_name: str,
+    idx_name: str,
+    *,
+    prev_alter_job_id: Optional[str],
+    post_alter_job_id: Optional[str],
+    timeout_s: float = 60.0,
+) -> None:
+    # On Doris Cloud, CREATE INDEX spawns a full SCHEMA_CHANGE job that builds inverted indexes on existing data.
+    if post_alter_job_id and post_alter_job_id != prev_alter_job_id:
+        return
+
+    for build_sql in (
+        f"BUILD INDEX {quote_ident(idx_name)} ON {quote_ident(table_name)}",
+        f"BUILD INDEX ON {quote_ident(table_name)}",
+    ):
+        try:
+            client.execute(build_sql)
+            _wait_for_build_index(client, table_name, timeout_s=timeout_s)
+            return
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "not needed to build" in msg:
+                return
+            if "not support specify index name in cloud mode" in msg:
+                continue
+            raise
 
 
 def list_user_indices(client: DorisClient, table_name: str) -> List[DorisIndexConfig]:
@@ -77,9 +164,7 @@ def list_user_indices(client: DorisClient, table_name: str) -> List[DorisIndexCo
         key_name = row.get("Key_name") or row.get("key_name") or ""
         col_name = row.get("Column_name") or row.get("column_name") or ""
         idx_type = row.get("Index_type") or row.get("index_type") or "INVERTED"
-        if not key_name or key_name in INTERNAL_INDEX_NAMES or key_name in seen:
-            continue
-        if key_name.startswith("idx_ngram_"):
+        if not key_name or key_name in seen or key_name.startswith("idx_ngram_"):
             continue
         seen.add(key_name)
         out.append(DorisIndexConfig(name=key_name, index_type=idx_type, columns=[col_name]))
@@ -95,7 +180,8 @@ def execute_create_scalar_index(
     index_type: str = "BTREE",
     wait_timeout: Optional[timedelta] = None,
 ) -> None:
-    _ = (partition, index_type)
+    _ = index_type
+    reject_doris_partition_arg(partition, "create_scalar_index")
     if column not in rec.schema.names:
         raise ValueError(f"Column {column!r} not in schema of {rec.table_name!r}")
 
@@ -110,22 +196,25 @@ def execute_create_scalar_index(
         setattr(rec, "_indexed_cols_cache", cached_cols)
     already_indexed = column in cached_cols
 
-    def _step_compact():
-        if already_indexed:
-            return
-        _wait_for_schema_change(client, rec.table_name, timeout_s=timeout_s)
-
     def _step_create():
         if already_indexed:
             return
+        prev_job_id = _wait_for_schema_change(client, rec.table_name, timeout_s=timeout_s)
         client.execute(
             f"CREATE INDEX IF NOT EXISTS {quote_ident(idx_name)} "
             f"ON {quote_ident(rec.table_name)} ({quote_ident(column)}) USING INVERTED"
         )
-        _wait_for_schema_change(client, rec.table_name, timeout_s=timeout_s)
+        post_job_id = _wait_for_schema_change(client, rec.table_name, timeout_s=timeout_s)
+        _ensure_historical_index_built(
+            client,
+            rec.table_name,
+            idx_name,
+            prev_alter_job_id=prev_job_id,
+            post_alter_job_id=post_job_id,
+            timeout_s=timeout_s,
+        )
         cached_cols.add(column)
 
-    run_debug_step("compact_files", _step_compact)
     run_debug_step("create_index", _step_create)
 
 
@@ -138,12 +227,8 @@ def execute_create_fts_index(
     wait: bool = True,
     **kwargs,
 ) -> None:
+    _ = wait
     _reject_fts_partition(partition)
-    if rec.partition_column:
-        raise NotImplementedError(
-            "FTS is only supported on non-partitioned (Simple) tables; "
-            "VALUE/HASH partition FTS is not implemented yet"
-        )
     if column not in rec.schema.names:
         raise ValueError(f"Column {column!r} not in schema of {rec.table_name!r}")
 
@@ -151,20 +236,26 @@ def execute_create_fts_index(
     replace_idx = bool(kwargs.get("replace", False))
     existing_names = {i.name for i in list_user_indices(client, rec.table_name)}
 
-    _wait_for_schema_change(client, rec.table_name)
+    prev_job_id = _wait_for_schema_change(client, rec.table_name)
     if idx_name in existing_names:
         if not replace_idx:
             return
         client.execute(f"DROP INDEX {quote_ident(idx_name)} ON {quote_ident(rec.table_name)}")
-        _wait_for_schema_change(client, rec.table_name)
+        prev_job_id = _wait_for_schema_change(client, rec.table_name)
 
     client.execute(
         f"CREATE INDEX IF NOT EXISTS {quote_ident(idx_name)} "
         f"ON {quote_ident(rec.table_name)} ({quote_ident(column)}) "
         f'USING INVERTED PROPERTIES("parser" = "unicode", "support_phrase" = "true")'
     )
-    if wait or True:
-        _wait_for_schema_change(client, rec.table_name)
+    post_job_id = _wait_for_schema_change(client, rec.table_name)
+    _ensure_historical_index_built(
+        client,
+        rec.table_name,
+        idx_name,
+        prev_alter_job_id=prev_job_id,
+        post_alter_job_id=post_job_id,
+    )
 
 
 def execute_fts_search(
@@ -178,16 +269,11 @@ def execute_fts_search(
     partition: Any = None,
     checkout_latest: bool = False,
 ) -> pd.DataFrame:
+    _ = checkout_latest
     _reject_fts_partition(partition)
-    if rec.partition_column:
-        raise NotImplementedError(
-            "FTS is only supported on non-partitioned (Simple) tables; "
-            "VALUE/HASH partition FTS is not implemented yet"
-        )
     if not query or not query.strip():
         raise ValueError("fts_search query cannot be empty")
 
-    # Locate FTS-indexed string columns (fallback to all string columns)
     rows = client.query_dicts(f"SHOW INDEX FROM {quote_ident(rec.table_name)}")
     fts_cols: List[str] = []
     for row in rows:
@@ -214,10 +300,43 @@ def execute_fts_search(
 
     target_schema = _projected_schema(rec.schema, columns)
     select_cols = ", ".join(quote_ident(f.name) for f in target_schema)
-    hint = STRONG_READ_WITH_TOPN_HINT if checkout_latest else ""
     limit_sql = f" LIMIT {int(limit)}" if limit is not None else ""
-    sql = f"SELECT {hint}{select_cols} FROM {quote_ident(rec.table_name)} WHERE {full_where}{limit_sql}"
+    sql = (
+        f"SELECT {STRONG_READ_WITH_TOPN_HINT}{select_cols} "
+        f"FROM {quote_ident(rec.table_name)} WHERE {full_where}{limit_sql}"
+    )
     return _run_select_arrow(client, sql, target_schema).to_pandas()
+
+
+def _unindexed_index_names(client: DorisClient, table_name: str, all_names: set[str]) -> set[str]:
+    escaped_tbl = table_name.replace("'", "''")
+    unfinished: set[str] = set()
+
+    alter_rows = client.query_dicts(
+        f"SHOW ALTER TABLE COLUMN WHERE TableName = '{escaped_tbl}' "
+        f"ORDER BY CreateTime DESC LIMIT 5"
+    )
+    for row in alter_rows:
+        state = str(row.get("State", "")).upper()
+        if state and state not in {"FINISHED", "CANCELLED"}:
+            return set(all_names)
+
+    build_rows = client.query_dicts(
+        f"SHOW BUILD INDEX WHERE TableName = '{escaped_tbl}' ORDER BY CreateTime DESC"
+    )
+    seen_targets: set[str] = set()
+    for row in build_rows:
+        state = str(row.get("State", "")).upper()
+        msg = str(row.get("IndexName") or row.get("Msg") or "")
+        matched_idx = [name for name in all_names if name in msg] or list(all_names)
+        for idx_name in matched_idx:
+            if idx_name in seen_targets:
+                continue
+            seen_targets.add(idx_name)
+            if state != "FINISHED":
+                unfinished.add(idx_name)
+
+    return unfinished
 
 
 def execute_list_index_coverage(
@@ -228,8 +347,7 @@ def execute_list_index_coverage(
     partition: Any = None,
     index_name: Optional[str] = None,
 ) -> List[IndexCoverage]:
-    if rec.partition_column:
-        assert partition is not None, "partition is required for partitioned table"
+    reject_doris_partition_arg(partition, "list_index_coverage")
 
     indices = list_user_indices(client, rec.table_name)
     if index_name is not None:
@@ -237,24 +355,23 @@ def execute_list_index_coverage(
     if not indices:
         return []
 
-    try:
-        row_cnt = execute_count_rows(
-            client=client, catalog=catalog, rec=rec, partition=partition
-        )
-    except ValueError:
-        row_cnt = 0
+    row_cnt = execute_count_rows(client=client, catalog=catalog, rec=rec)
+    unfinished = _unindexed_index_names(client, rec.table_name, {i.name for i in indices})
 
-    return [
-        IndexCoverage(
-            table_name=rec.table_name,
-            partition=partition,
-            index_name=idx.name,
-            num_indexed_rows=row_cnt,
-            num_unindexed_rows=0,
-            fully_indexed=True,
+    out: List[IndexCoverage] = []
+    for idx in indices:
+        is_ready = idx.name not in unfinished
+        out.append(
+            IndexCoverage(
+                table_name=rec.table_name,
+                partition=None,
+                index_name=idx.name,
+                num_indexed_rows=row_cnt if is_ready else 0,
+                num_unindexed_rows=0 if is_ready else row_cnt,
+                fully_indexed=is_ready,
+            )
         )
-        for idx in indices
-    ]
+    return out
 
 
 def query_table_visible_version(client: DorisClient, table_name: str) -> int:
@@ -264,103 +381,143 @@ def query_table_visible_version(client: DorisClient, table_name: str) -> int:
     return max(int(r.get("VisibleVersion", 1) or 1) for r in rows)
 
 
-def execute_partition_status(
+def _parse_compaction_rowsets(rowsets: Sequence[str]) -> Tuple[int, int]:
+    """Return `(total_bytes, non_empty_rowset_count)` from BE CompactionStatus rowset lines."""
+    total_bytes = 0
+    non_empty_count = 0
+    for line in rowsets:
+        parts = str(line).strip().split()
+        # Format: `[start-end] <num_segments> DATA <overlap> <rowset_id> <size...>`
+        if len(parts) < 6:
+            continue
+        try:
+            num_segments = int(parts[1])
+        except ValueError:
+            num_segments = 0
+        if num_segments > 0:
+            non_empty_count += 1
+        size_txt = " ".join(parts[5:])
+        total_bytes += parse_doris_byte_size(size_txt)
+    return total_bytes, non_empty_count
+
+
+def query_table_physical_stats(
     *,
     client: DorisClient,
-    catalog: DorisCatalog,
+    stream_loader: Any,
+    table_name: str,
+    row_cnt: int,
+) -> Tuple[int, int]:
+    """Query real physical `(total_bytes, num_fragments)` from Doris FE & BE tablet metadata."""
+    show_data_bytes = 0
+    data_rows = client.query_dicts(f"SHOW DATA FROM {quote_ident(table_name)}")
+    for row in data_rows:
+        if not row.get("TableName"):
+            continue
+        show_data_bytes += parse_doris_byte_size(row.get("Size")) + parse_doris_byte_size(
+            row.get("RemoteSize")
+        )
+
+    tablet_rows = client.query_dicts(f"SHOW TABLETS FROM {quote_ident(table_name)}")
+    seen_tablets: set[str] = set()
+    compaction_urls: List[str] = []
+    tablet_reported_bytes = 0
+    for row in tablet_rows:
+        tid = str(row.get("TabletId") or "")
+        if not tid or tid in seen_tablets:
+            continue
+        seen_tablets.add(tid)
+        tablet_reported_bytes += parse_doris_byte_size(
+            row.get("DataSize") or row.get("LocalDataSize")
+        ) + parse_doris_byte_size(row.get("RemoteDataSize"))
+        url = str(row.get("CompactionStatus") or "").strip()
+        if url:
+            compaction_urls.append(url)
+
+    http = stream_loader._get_http_session() if stream_loader is not None else None
+    if http is not None and compaction_urls:
+        rowset_bytes = 0
+        non_empty_rowsets = 0
+        all_ok = True
+        for url in compaction_urls:
+            try:
+                resp = http.get(url, timeout=(1.5, 2.0))
+                if resp.status_code != 200:
+                    all_ok = False
+                    break
+                payload = resp.json()
+                b_cnt, r_cnt = _parse_compaction_rowsets(payload.get("rowsets") or [])
+                rowset_bytes += b_cnt
+                non_empty_rowsets += r_cnt
+            except Exception:
+                all_ok = False
+                break
+        if all_ok:
+            return max(show_data_bytes, tablet_reported_bytes, rowset_bytes), non_empty_rowsets
+
+    fallback_bytes = max(show_data_bytes, tablet_reported_bytes)
+    fallback_fragments = 0 if row_cnt == 0 else max(1, len(seen_tablets))
+    return fallback_bytes, fallback_fragments
+
+
+def query_table_statistics_dict(
+    *,
+    client: DorisClient,
+    stream_loader: Any,
     rec: DorisSchemaRecord,
-    partition: Any,
-) -> PartitionStatus:
-    if rec.partition_type.upper() != "HASH":
-        raise TypeError(
-            f"partition_status is only supported for HASH tables, got {rec.partition_type!r}"
-        )
-    if partition is None:
-        raise ValueError("partition is required for partition_status")
-
-    b = int(partition)
-    fresh = catalog.get(rec.table_name, refresh=True) or rec
-    try:
-        row_cnt = execute_count_rows(client=client, catalog=catalog, rec=fresh, partition=b)
-        is_mat = (b in fresh.materialized_buckets) or (row_cnt > 0)
-    except ValueError:
-        row_cnt = 0
-        is_mat = False
-
-    if not is_mat:
-        return PartitionStatus(
-            table_name=rec.table_name,
-            partition=b,
-            partitions=rec.partitions,
-            materialized=False,
-            version=None,
-            stats=None,
-            coverage=[],
-        )
-
-    ver = query_table_visible_version(client, rec.table_name)
-    cov = execute_list_index_coverage(
-        client=client, catalog=catalog, rec=fresh, partition=b
-    )
-    stats = _coerce_table_statistics(
-        {
-            "total_bytes": 0,
-            "num_rows": row_cnt,
-            "num_indices": len(cov),
-            "fragment_stats": {
-                "num_fragments": 1,
-                "num_small_fragments": 0,
-                "lengths": {
-                    "min": row_cnt,
-                    "max": row_cnt,
-                    "mean": float(row_cnt),
-                    "p25": row_cnt,
-                    "p50": row_cnt,
-                    "p75": row_cnt,
-                    "p99": row_cnt,
-                },
-            },
-        }
-    )
-    return PartitionStatus(
+) -> dict:
+    row_cnt = execute_count_rows(client=client, catalog=None, rec=rec)  # type: ignore[arg-type]
+    indices = list_user_indices(client, rec.table_name)
+    total_bytes, num_fragments = query_table_physical_stats(
+        client=client,
+        stream_loader=stream_loader,
         table_name=rec.table_name,
-        partition=b,
-        partitions=rec.partitions,
-        materialized=True,
-        version=ver,
-        stats=stats,
-        coverage=cov,
+        row_cnt=row_cnt,
     )
+    mean_rows = (float(row_cnt) / num_fragments) if num_fragments > 0 else 0.0
+    approx_len = int(round(mean_rows)) if num_fragments > 0 else 0
+    return {
+        "total_bytes": int(total_bytes),
+        "num_rows": int(row_cnt),
+        "num_indices": len(indices),
+        "fragment_stats": {
+            "num_fragments": int(num_fragments),
+            "num_small_fragments": 0,
+            "lengths": {
+                "min": approx_len,
+                "max": row_cnt if num_fragments <= 1 else approx_len,
+                "mean": mean_rows,
+                "p25": approx_len,
+                "p50": approx_len,
+                "p75": approx_len,
+                "p99": row_cnt if num_fragments <= 1 else approx_len,
+            },
+        },
+    }
 
 
 def build_debug_snapshot(
     *,
     client: DorisClient,
     catalog: DorisCatalog,
+    stream_loader: Any,
     rec: DorisSchemaRecord,
     partition: Any = None,
 ) -> Tuple[Optional[int], Optional[dict]]:
+    if partition is not None:
+        return None, None
     ver = query_table_visible_version(client, rec.table_name)
-    try:
-        rows = execute_count_rows(
-            client=client,
-            catalog=catalog,
-            rec=rec,
-            partition=partition if rec.partition_column else None,
-        )
-    except ValueError:
-        rows = 0
-
-    if rec.partition_column and partition is None:
-        cov: List[IndexCoverage] = []
-    else:
-        cov = execute_list_index_coverage(
-            client=client, catalog=catalog, rec=rec, partition=partition
-        )
-
+    rows = execute_count_rows(client=client, catalog=catalog, rec=rec)
+    _, num_fragments = query_table_physical_stats(
+        client=client,
+        stream_loader=stream_loader,
+        table_name=rec.table_name,
+        row_cnt=rows,
+    )
+    cov = execute_list_index_coverage(client=client, catalog=catalog, rec=rec)
     state = {
         "rows": rows,
-        "fragments": 1,
+        "fragments": num_fragments,
         "num_indices": len(cov),
         "coverage": [
             {

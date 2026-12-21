@@ -1,16 +1,15 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
 import queue
 import threading
+from contextlib import contextmanager
 from typing import Any, Iterator, List, Optional, Sequence, Tuple
 
 import pyarrow as pa
 import pymysql
 import pymysql.cursors
-from loguru import logger
-
 from dldb.doris.config import DorisConnectionConfig
+from loguru import logger
 
 
 def quote_ident(name: str) -> str:
@@ -136,6 +135,10 @@ class DorisClient:
                 rows = list(cur.fetchall())
                 cols = [desc[0] for desc in (cur.description or [])]
                 return rows, cols
+
+    def table_exists_physical(self, table_name: str) -> bool:
+        rows, _ = self.query_tuples("SHOW TABLES")
+        return any(bool(r) and str(r[0]) == table_name for r in rows)
 
     def _new_flight_conn(self) -> Any:
         import adbc_driver_flightsql.dbapi as flight_sql

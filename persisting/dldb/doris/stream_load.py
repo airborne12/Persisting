@@ -5,19 +5,18 @@ import json
 import math
 import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence, Union
 import uuid
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.ipc as ipc
 import requests
-from requests.adapters import HTTPAdapter
-
 from dldb.doris.client import quote_ident
 from dldb.doris.config import DorisConnectionConfig
-from dldb.doris.schema import HIDDEN_BUCKET_COL
+from requests.adapters import HTTPAdapter
 
 
 def _normalize_json_value(val: Any) -> Any:
@@ -46,17 +45,10 @@ def _normalize_json_value(val: Any) -> Any:
 def dataframe_to_jsonl_bytes(
     df: pd.DataFrame,
     columns: Sequence[str],
-    *,
-    extra_col: Optional[tuple[str, Sequence[Any]]] = None,
 ) -> bytes:
     if len(df) == 0:
         return b""
-    proj_cols = [c for c in columns if extra_col is None or c != extra_col[0]]
-    sub = df[proj_cols]
-    if extra_col is not None:
-        sub = sub.copy(deep=False)
-        sub[extra_col[0]] = extra_col[1]
-        sub = sub[list(columns)]
+    sub = df[list(columns)]
     text = sub.to_json(orient="records", lines=True, force_ascii=False)
     return text.encode("utf-8") if text else b""
 
@@ -106,15 +98,10 @@ def try_datas_to_arrow_ipc_bytes(
     datas: Union[pd.DataFrame, pa.Table],
     logical_schema: pa.Schema,
     physical_columns: Sequence[str],
-    *,
-    extra_col: Optional[tuple[str, Sequence[Any]]] = None,
 ) -> Optional[bytes]:
     """Serialize full-row DataFrame or Arrow Table into Doris physical-order Arrow IPC stream."""
     wire_fields: List[pa.Field] = []
     for col in physical_columns:
-        if col == HIDDEN_BUCKET_COL:
-            wire_fields.append(pa.field(HIDDEN_BUCKET_COL, pa.int16(), nullable=False))
-            continue
         f = logical_schema.field(col)
         wt = _doris_wire_arrow_type(f.type)
         if wt is None:
@@ -127,24 +114,16 @@ def try_datas_to_arrow_ipc_bytes(
             if datas.num_rows == 0:
                 return b""
             arrays: List[pa.Array] = []
-            for field in wire_fields:
-                if extra_col is not None and field.name == extra_col[0]:
-                    arrays.append(pa.array(extra_col[1], type=field.type))
-                else:
-                    col_arr = datas.column(field.name)
-                    if col_arr.type != field.type:
-                        col_arr = col_arr.cast(field.type)
-                    arrays.append(col_arr)
+            for wf in wire_fields:
+                col_arr = datas.column(wf.name)
+                if col_arr.type != wf.type:
+                    col_arr = col_arr.cast(wf.type)
+                arrays.append(col_arr)
             tbl = pa.Table.from_arrays(arrays, schema=wire_schema)
         else:
             if len(datas) == 0:
                 return b""
-            proj = [c for c in physical_columns if extra_col is None or c != extra_col[0]]
-            sub = datas[proj]
-            if extra_col is not None:
-                sub = sub.copy(deep=False)
-                sub[extra_col[0]] = np.asarray(extra_col[1], dtype=np.int16)
-                sub = sub[list(physical_columns)]
+            sub = datas[list(physical_columns)]
             tbl = pa.Table.from_pandas(sub, schema=wire_schema, preserve_index=False)
 
         buf = io.BytesIO()
@@ -155,8 +134,14 @@ def try_datas_to_arrow_ipc_bytes(
         return None
 
 
+@dataclass
+class _LabelWaitFlight:
+    done: threading.Event = field(default_factory=threading.Event)
+    error: Optional[BaseException] = None
+
+
 class DorisStreamLoader:
-    """Thread-safe HTTP Stream Load client with per-thread keep-alive pooling & 307 auth preservation."""
+    """Thread-safe HTTP Stream Load client with Singleflight label visibility confirmation."""
 
     def __init__(self, config: DorisConnectionConfig) -> None:
         self.config = config
@@ -165,6 +150,8 @@ class DorisStreamLoader:
         self._sessions: List[requests.Session] = []
         self._pending_lock = threading.Lock()
         self._pending_labels: Dict[str, set[str]] = {}
+        self._flights_lock = threading.Lock()
+        self._flights: Dict[Tuple[str, str], _LabelWaitFlight] = {}
 
     def clear_pending(self, table_name: Optional[str] = None) -> None:
         with self._pending_lock:
@@ -173,80 +160,143 @@ class DorisStreamLoader:
             else:
                 self._pending_labels.pop(table_name, None)
 
-    def has_pending(self, table_name: str) -> bool:
+    def has_pending(self, table_name: Optional[str] = None) -> bool:
         with self._pending_lock:
+            if table_name is None:
+                return any(bool(v) for v in self._pending_labels.values())
             return bool(self._pending_labels.get(table_name))
+
+    def _add_pending_label(self, table_name: str, label: str) -> None:
+        with self._pending_lock:
+            self._pending_labels.setdefault(table_name, set()).add(label)
+
+    def _discard_pending_label(self, table_name: str, label: str) -> None:
+        with self._pending_lock:
+            cur = self._pending_labels.get(table_name)
+            if cur is not None:
+                cur.discard(label)
+                if not cur:
+                    self._pending_labels.pop(table_name, None)
+
+    def _await_label_visible(
+        self,
+        table_name: str,
+        label: str,
+        *,
+        timeout_s: Optional[float] = None,
+    ) -> None:
+        wait_s = float(timeout_s if timeout_s is not None else self.config.visibility_timeout_s)
+        flight_key = (table_name, label)
+        with self._flights_lock:
+            flight = self._flights.get(flight_key)
+            if flight is None:
+                flight = _LabelWaitFlight()
+                self._flights[flight_key] = flight
+                is_leader = True
+            else:
+                is_leader = False
+
+        if not is_leader:
+            if not flight.done.wait(timeout=wait_s):
+                raise TimeoutError(
+                    f"Timed out waiting for Doris load visibility on {table_name} (label={label})"
+                )
+            if flight.error is not None:
+                raise flight.error
+            return
+
+        http = self._get_http_session()
+        state_url = (
+            f"http://{self.config.host}:{self.config.http_port}"
+            f"/api/{self.config.database}/get_load_state"
+        )
+        auth = (self.config.user, self.config.password)
+        deadline = time.monotonic() + wait_s
+        attempt = 0
+        last_state = ""
+
+        try:
+            while True:
+                try:
+                    resp = http.get(
+                        state_url,
+                        params={"label": label},
+                        auth=auth,
+                        timeout=(self.config.connect_timeout_s, min(10.0, max(1.0, wait_s))),
+                    )
+                except Exception as exc:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Timed out polling Doris get_load_state on {table_name} "
+                            f"(label={label}): {exc}"
+                        ) from exc
+                    time.sleep(0.02)
+                    continue
+
+                if resp.status_code in (401, 403):
+                    raise RuntimeError(
+                        f"Doris get_load_state HTTP {resp.status_code} on {table_name} "
+                        f"(label={label}): {resp.text[:300]}"
+                    )
+
+                if resp.status_code == 200:
+                    data = resp.json()
+                    state = str(data.get("data") or data.get("state") or "").strip().upper()
+                    last_state = state
+
+                    if state == "VISIBLE":
+                        self._discard_pending_label(table_name, label)
+                        return
+
+                    if state in {"ABORTED", "CANCELLED"}:
+                        self._discard_pending_label(table_name, label)
+                        raise RuntimeError(
+                            f"Doris load {state} on {table_name} (label={label}): {data}"
+                        )
+                else:
+                    last_state = f"HTTP_{resp.status_code}"
+
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Timed out waiting for Doris load visibility on {table_name} "
+                        f"(label={label}, last_state={last_state!r})"
+                    )
+
+                attempt += 1
+                time.sleep(min(0.05, 0.01 + attempt * 0.005))
+        except BaseException as exc:
+            flight.error = exc
+            raise
+        finally:
+            with self._flights_lock:
+                self._flights.pop(flight_key, None)
+            flight.done.set()
 
     def flush_pending(
         self,
         table_name: Optional[str] = None,
         *,
-        timeout_s: float = 30.0,
-        ignore_errors: bool = False,
+        timeout_s: Optional[float] = None,
     ) -> None:
         with self._pending_lock:
             if not self._pending_labels:
                 return
             if table_name is not None:
-                targets = {table_name: set(self._pending_labels.get(table_name, ()))}
-                if not targets[table_name]:
+                lbls = set(self._pending_labels.get(table_name, ()))
+                if not lbls:
                     return
+                targets = {table_name: lbls}
             else:
                 targets = {t: set(lbls) for t, lbls in self._pending_labels.items() if lbls}
                 if not targets:
                     return
 
-        http = self._get_http_session()
-        state_url = f"http://{self.config.host}:{self.config.http_port}/api/{self.config.database}/get_load_state"
-        auth = (self.config.user, self.config.password)
-        deadline = time.monotonic() + timeout_s
-
+        wait_s = float(timeout_s if timeout_s is not None else self.config.visibility_timeout_s)
+        deadline = time.monotonic() + wait_s
         for tbl, labels in targets.items():
             for lbl in labels:
-                while True:
-                    try:
-                        resp = http.get(
-                            state_url,
-                            params={"label": lbl},
-                            auth=auth,
-                            timeout=(self.config.connect_timeout_s, 10.0),
-                        )
-                        data = resp.json() if resp.status_code == 200 else {}
-                        state = str(data.get("data") or "").upper()
-                    except Exception:
-                        if ignore_errors:
-                            break
-                        raise
-
-                    if state in {"VISIBLE", "UNKNOWN"} or (
-                        ignore_errors and resp.status_code != 200
-                    ):
-                        with self._pending_lock:
-                            cur = self._pending_labels.get(tbl)
-                            if cur is not None:
-                                cur.discard(lbl)
-                                if not cur:
-                                    self._pending_labels.pop(tbl, None)
-                        break
-
-                    if state == "ABORTED":
-                        with self._pending_lock:
-                            cur = self._pending_labels.get(tbl)
-                            if cur is not None:
-                                cur.discard(lbl)
-                        if ignore_errors:
-                            break
-                        raise RuntimeError(
-                            f"Doris async group_commit aborted on {tbl} (label={lbl}): {data}"
-                        )
-
-                    if time.monotonic() >= deadline:
-                        if ignore_errors:
-                            break
-                        raise TimeoutError(
-                            f"Timed out waiting for Doris async group_commit visibility on {tbl} (label={lbl}, last_state={state})"
-                        )
-                    time.sleep(0.015)
+                remaining = max(0.05, deadline - time.monotonic())
+                self._await_label_visible(tbl, lbl, timeout_s=remaining)
 
     def _get_http_session(self) -> requests.Session:
         sess = getattr(self._tls, "session", None)
@@ -263,18 +313,16 @@ class DorisStreamLoader:
 
     def close(self) -> None:
         try:
-            self.flush_pending(timeout_s=10.0, ignore_errors=True)
-        except Exception:
-            pass
-        self.clear_pending()
-        with self._sessions_lock:
-            sessions = list(self._sessions)
-            self._sessions.clear()
-        for sess in sessions:
-            try:
-                sess.close()
-            except Exception:
-                pass
+            self.flush_pending(timeout_s=self.config.visibility_timeout_s)
+        finally:
+            with self._sessions_lock:
+                sessions = list(self._sessions)
+                self._sessions.clear()
+            for sess in sessions:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
 
     def load_arrow_bytes(
         self,
@@ -350,16 +398,16 @@ class DorisStreamLoader:
             and gc_mode.lower() != "off_mode"
         )
         if not effective_gc:
-            # Ensure any prior async_mode writes on this table are visible before non-GC / partial Stream Load
             self.flush_pending(table_name)
 
+        req_headers = dict(headers)
         if partial_columns:
-            headers["partial_columns"] = "true"
-            headers["label"] = f"dldb_part_{uuid.uuid4().hex}"
+            req_headers["partial_columns"] = "true"
+            req_headers["label"] = f"dldb_part_{uuid.uuid4().hex}"
         elif effective_gc:
-            headers["group_commit"] = gc_mode
+            req_headers["group_commit"] = gc_mode
         else:
-            headers["label"] = f"dldb_sl_{uuid.uuid4().hex}"
+            req_headers["label"] = f"dldb_sl_{uuid.uuid4().hex}"
 
         fe_url = (
             f"http://{self.config.host}:{self.config.http_port}"
@@ -369,7 +417,7 @@ class DorisStreamLoader:
         timeout = (self.config.connect_timeout_s, self.config.read_timeout_s)
         http = self._get_http_session()
 
-        fe_headers = {**headers, "Expect": "100-continue"}
+        fe_headers = {**req_headers, "Expect": "100-continue"}
         resp = http.put(
             fe_url,
             data=None,
@@ -380,11 +428,11 @@ class DorisStreamLoader:
         )
         if resp.status_code in (301, 302, 303, 307, 308) and "Location" in resp.headers:
             be_url = resp.headers["Location"]
-            # Do NOT send Expect: 100-continue on Hop 2 with urllib3/requests keep-alive sockets
+            # Do NOT send Expect: 100-continue on Hop 2 with urllib3/requests keep-alive sockets.
             resp = http.put(
                 be_url,
                 data=payload,
-                headers=headers,
+                headers=req_headers,
                 auth=auth,
                 allow_redirects=False,
                 timeout=timeout,
@@ -392,9 +440,10 @@ class DorisStreamLoader:
         elif resp.status_code == 200:
             body = resp.json()
             if body.get("NumberLoadedRows", 0) == 0 and payload:
-                direct_headers = dict(headers)
+                direct_headers = dict(req_headers)
                 if "label" in direct_headers:
                     direct_headers["label"] = f"dldb_sl_{uuid.uuid4().hex}"
+                    req_headers = direct_headers
                 resp = http.put(
                     fe_url,
                     data=payload,
@@ -413,12 +462,20 @@ class DorisStreamLoader:
         filtered = int(result.get("NumberFilteredRows", 0) or 0)
         if status not in {"Success", "Publish Timeout"} or filtered > 0:
             raise RuntimeError(f"Doris Stream Load failed on {table_name}: {result}")
-        if (
-            effective_gc
-            and gc_mode.lower() == "async_mode"
-            and result.get("GroupCommit")
-            and result.get("Label")
-        ):
-            with self._pending_lock:
-                self._pending_labels.setdefault(table_name, set()).add(str(result["Label"]))
+
+        label = str(result.get("Label") or req_headers.get("label") or "").strip()
+        needs_visibility_wait = (status == "Publish Timeout") or (
+            effective_gc and gc_mode.lower() == "async_mode"
+        )
+        if needs_visibility_wait:
+            if not label:
+                raise RuntimeError(
+                    f"Doris Stream Load returned status={status!r} without Label on {table_name}: {result}"
+                )
+            self._add_pending_label(table_name, label)
+            self._await_label_visible(
+                table_name,
+                label,
+                timeout_s=self.config.visibility_timeout_s,
+            )
         return result

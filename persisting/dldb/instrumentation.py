@@ -313,7 +313,7 @@ def _default_specs() -> Tuple[_ApiSpec, ...]:
         _ApiSpec(
             method="create_table",
             api="create_table",
-            meta_fn=lambda self, table_name, schema, mode="create", partition_column=None, partition_type="VALUE", partitions=-1: {
+            meta_fn=lambda self, table_name, schema, mode="create", partition_column=None, partition_type="VALUE", partitions=-1, **_extra: {
                 "table_name": table_name,
                 "partition_type": partition_type,
                 "partition_column": partition_column,

@@ -2,16 +2,14 @@ from __future__ import annotations
 
 import json
 import threading
-from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import pyarrow as pa
-
 from dldb.doris.client import DorisClient, quote_ident
 from dldb.doris.schema import CATALOG_TABLE_NAME
 from dldb.utils import schema_from_string, schema_to_string
 
-MATERIALIZED_BUCKETS_TABLE = "__dldb_materialized_buckets"
 STRONG_META_HINT = (
     "/*+ SET_VAR(cloud_partition_version_cache_ttl_ms=0, "
     "cloud_table_version_cache_ttl_ms=0, enable_strong_consistency_read=true) */ "
@@ -22,20 +20,17 @@ STRONG_META_HINT = (
 class DorisSchemaRecord:
     table_name: str
     schema_str: str
-    partition_column: str
-    partition_type: str
-    partitions: int
     unique_keys: Tuple[str, ...]
+    distribution_keys: Tuple[str, ...]
+    buckets: int
     physical_columns: Tuple[str, ...]
-    materialized_buckets: Set[int] = field(default_factory=set)
+    partition_column: str = ""
+    partition_type: str = ""
+    partitions: int = -1
 
     @property
     def schema(self) -> pa.Schema:
         return schema_from_string(self.schema_str)
-
-    @property
-    def has_dldb_bucket(self) -> bool:
-        return bool(self.partition_column and self.partition_type.upper() == "HASH")
 
 
 class _CatalogTableUpdateShim:
@@ -59,7 +54,7 @@ class _CatalogTableUpdateShim:
 
 
 class DorisCatalog:
-    """Manages `__dldb_information_schema` and lock-free `__dldb_materialized_buckets` inside Doris."""
+    """Manages `__dldb_information_schema` inside Doris."""
 
     def __init__(self, client: DorisClient) -> None:
         self.client = client
@@ -83,20 +78,10 @@ class DorisCatalog:
                     `partition_type` VARCHAR(64) NOT NULL,
                     `partitions` INT NOT NULL,
                     `unique_keys_json` STRING NOT NULL,
+                    `distribution_keys_json` STRING NULL,
+                    `buckets` INT NULL,
                     `physical_columns_json` STRING NOT NULL
                 ) UNIQUE KEY(`table_name`)
-                DISTRIBUTED BY HASH(`table_name`) BUCKETS 1
-                PROPERTIES (
-                    "enable_unique_key_merge_on_write" = "true"
-                )
-                """
-            )
-            self.client.execute(
-                f"""
-                CREATE TABLE IF NOT EXISTS {quote_ident(MATERIALIZED_BUCKETS_TABLE)} (
-                    `table_name` VARCHAR(256) NOT NULL,
-                    `bucket_id` INT NOT NULL
-                ) UNIQUE KEY(`table_name`, `bucket_id`)
                 DISTRIBUTED BY HASH(`table_name`) BUCKETS 1
                 PROPERTIES (
                     "enable_unique_key_merge_on_write" = "true"
@@ -109,33 +94,33 @@ class DorisCatalog:
         with self._lock:
             self._records = None
 
-    def _load_records(self, *, strong: bool = False) -> Dict[str, DorisSchemaRecord]:
+    def _load_records(self, *, strong: bool = True) -> Dict[str, DorisSchemaRecord]:
         self._ensure_catalog_table()
         hint = STRONG_META_HINT if strong else ""
         rows = self.client.query_dicts(
             f"SELECT {hint}`table_name`, `schema_str`, `partition_column`, "
-            f"`partition_type`, `partitions`, `unique_keys_json`, `physical_columns_json` "
+            f"`partition_type`, `partitions`, `unique_keys_json`, "
+            f"`distribution_keys_json`, `buckets`, `physical_columns_json` "
             f"FROM {quote_ident(CATALOG_TABLE_NAME)}"
         )
-        b_rows, _ = self.client.query_tuples(
-            f"SELECT {hint}`table_name`, `bucket_id` FROM {quote_ident(MATERIALIZED_BUCKETS_TABLE)}"
-        )
-        buckets_by_tbl: Dict[str, Set[int]] = {}
-        for tname, bid in b_rows:
-            buckets_by_tbl.setdefault(str(tname), set()).add(int(bid))
 
         records: Dict[str, DorisSchemaRecord] = {}
         for row in rows:
             tname = row["table_name"]
+            uk = tuple(json.loads(row["unique_keys_json"]))
+            dist_raw = row.get("distribution_keys_json")
+            dist_keys = tuple(json.loads(dist_raw)) if dist_raw else uk
+            buckets_val = int(row["buckets"]) if row.get("buckets") else 16
             records[tname] = DorisSchemaRecord(
                 table_name=tname,
                 schema_str=row["schema_str"],
-                partition_column=row["partition_column"] or "",
-                partition_type=row["partition_type"] or "",
-                partitions=int(row["partitions"]),
-                unique_keys=tuple(json.loads(row["unique_keys_json"])),
+                unique_keys=uk,
+                distribution_keys=dist_keys,
+                buckets=buckets_val,
                 physical_columns=tuple(json.loads(row["physical_columns_json"])),
-                materialized_buckets=buckets_by_tbl.get(tname, set()),
+                partition_column=row.get("partition_column") or "",
+                partition_type=row.get("partition_type") or "",
+                partitions=int(row.get("partitions", -1)),
             )
         with self._lock:
             self._records = records
@@ -165,139 +150,56 @@ class DorisCatalog:
 
     def list_tables(self) -> List[str]:
         records = self._load_records(strong=True)
-        hidden = {CATALOG_TABLE_NAME, MATERIALIZED_BUCKETS_TABLE}
-        return sorted(name for name in records.keys() if name not in hidden)
+        return sorted(name for name in records.keys() if name != CATALOG_TABLE_NAME)
 
     def upsert_record(
         self,
         *,
         table_name: str,
         schema: pa.Schema,
-        partition_column: Optional[str],
-        partition_type: Optional[str],
-        partitions: Optional[int],
         unique_keys: Sequence[str],
+        distribution_keys: Sequence[str],
+        buckets: int,
         physical_columns: Sequence[str],
-        materialized_buckets: Iterable[int] = (),
-        reset_buckets: bool = False,
     ) -> DorisSchemaRecord:
         self._ensure_catalog_table()
-        if not partition_column:
-            norm_col = ""
-            norm_type = ""
-            norm_parts = -1
-        else:
-            norm_col = partition_column
-            norm_type = (partition_type or "VALUE").upper()
-            norm_parts = int(partitions) if (partitions is not None and norm_type == "HASH") else -1
-
         schema_str = schema_to_string(schema)
         uk_tuple = tuple(unique_keys)
+        dist_tuple = tuple(distribution_keys)
         phys_tuple = tuple(physical_columns)
-        mat_set = {int(b) for b in materialized_buckets}
-
-        if reset_buckets:
-            self.client.execute(
-                f"DELETE FROM {quote_ident(MATERIALIZED_BUCKETS_TABLE)} WHERE `table_name` = %s",
-                (table_name,),
-            )
 
         self.client.execute(
             f"INSERT INTO {quote_ident(CATALOG_TABLE_NAME)} "
             f"(`table_name`, `schema_str`, `partition_column`, `partition_type`, "
-            f"`partitions`, `unique_keys_json`, `physical_columns_json`) "
-            f"VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            f"`partitions`, `unique_keys_json`, `distribution_keys_json`, `buckets`, "
+            f"`physical_columns_json`) "
+            f"VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (
                 table_name,
                 schema_str,
-                norm_col,
-                norm_type,
-                norm_parts,
+                "",
+                "",
+                -1,
                 json.dumps(list(uk_tuple)),
+                json.dumps(list(dist_tuple)),
+                int(buckets),
                 json.dumps(list(phys_tuple)),
             ),
         )
-        if mat_set:
-            placeholders = ", ".join(["(%s, %s)"] * len(mat_set))
-            params: List[object] = []
-            for b in sorted(mat_set):
-                params.extend([table_name, int(b)])
-            self.client.execute(
-                f"INSERT INTO {quote_ident(MATERIALIZED_BUCKETS_TABLE)} (`table_name`, `bucket_id`) VALUES {placeholders}",
-                params,
-            )
 
         rec = DorisSchemaRecord(
             table_name=table_name,
             schema_str=schema_str,
-            partition_column=norm_col,
-            partition_type=norm_type,
-            partitions=norm_parts,
             unique_keys=uk_tuple,
+            distribution_keys=dist_tuple,
+            buckets=int(buckets),
             physical_columns=phys_tuple,
-            materialized_buckets=mat_set,
         )
         with self._lock:
             if self._records is None:
                 self._records = {}
             self._records[table_name] = rec
         return rec
-
-    def mark_buckets_materialized(self, table_name: str, buckets: Iterable[int]) -> None:
-        """Lock-free, concurrency-safe per-bucket insert on UNIQUE KEY(table_name, bucket_id)."""
-        new_buckets = {int(b) for b in buckets}
-        if not new_buckets:
-            return
-        self._ensure_catalog_table()
-        rec = self.get(table_name)
-        if rec is not None and not rec.has_dldb_bucket:
-            return
-        missing = new_buckets - (rec.materialized_buckets if rec is not None else set())
-        if not missing:
-            return
-
-        placeholders = ", ".join(["(%s, %s)"] * len(missing))
-        params: List[object] = []
-        for b in sorted(missing):
-            params.extend([table_name, int(b)])
-        self.client.execute(
-            f"INSERT INTO {quote_ident(MATERIALIZED_BUCKETS_TABLE)} (`table_name`, `bucket_id`) VALUES {placeholders}",
-            params,
-        )
-        if rec is not None:
-            with self._lock:
-                rec.materialized_buckets |= missing
-
-    def is_bucket_materialized(self, table_name: str, bucket: int) -> bool:
-        b = int(bucket)
-        rec = self.get(table_name)
-        if rec is not None and b in rec.materialized_buckets:
-            return True
-        self._ensure_catalog_table()
-        rows, _ = self.client.query_tuples(
-            f"SELECT {STRONG_META_HINT}1 FROM {quote_ident(MATERIALIZED_BUCKETS_TABLE)} "
-            f"WHERE `table_name` = %s AND `bucket_id` = %s LIMIT 1",
-            (table_name, b),
-        )
-        if rows:
-            if rec is not None:
-                with self._lock:
-                    rec.materialized_buckets.add(b)
-            return True
-        return False
-
-    def unmark_bucket_materialized(self, table_name: str, bucket: int) -> None:
-        self._ensure_catalog_table()
-        b = int(bucket)
-        self.client.execute(
-            f"DELETE FROM {quote_ident(MATERIALIZED_BUCKETS_TABLE)} "
-            f"WHERE `table_name` = %s AND `bucket_id` = %s",
-            (table_name, b),
-        )
-        rec = self.get(table_name)
-        if rec is not None:
-            with self._lock:
-                rec.materialized_buckets.discard(b)
 
     def update_schema(
         self,
@@ -311,23 +213,16 @@ class DorisCatalog:
         return self.upsert_record(
             table_name=table_name,
             schema=new_schema,
-            partition_column=rec.partition_column or None,
-            partition_type=rec.partition_type or None,
-            partitions=rec.partitions,
             unique_keys=rec.unique_keys,
+            distribution_keys=rec.distribution_keys,
+            buckets=rec.buckets,
             physical_columns=new_physical_columns,
-            materialized_buckets=rec.materialized_buckets,
-            reset_buckets=False,
         )
 
     def drop(self, table_name: str) -> None:
         self._ensure_catalog_table()
         self.client.execute(
             f"DELETE FROM {quote_ident(CATALOG_TABLE_NAME)} WHERE `table_name` = %s",
-            (table_name,),
-        )
-        self.client.execute(
-            f"DELETE FROM {quote_ident(MATERIALIZED_BUCKETS_TABLE)} WHERE `table_name` = %s",
             (table_name,),
         )
         with self._lock:

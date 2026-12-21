@@ -3,7 +3,6 @@ from __future__ import annotations
 import pyarrow as pa
 import pytest
 
-
 JSON_STRING_TYPE = pa.large_string()
 
 WT_LANDING_SCHEMA = pa.schema(
@@ -33,17 +32,6 @@ WT_LANDING_SCHEMA = pa.schema(
     ]
 )
 
-WT_ENV_CONFIG_SCHEMA = pa.schema(
-    [
-        pa.field("id", pa.int64(), nullable=False),
-        pa.field("env_id", pa.string(), nullable=False),
-        pa.field("job_id", pa.string(), nullable=False),
-        pa.field("finished", pa.bool_(), nullable=False),
-        pa.field("env_name", pa.string(), nullable=False),
-        pa.field("created_at", pa.int64(), nullable=False),
-    ]
-)
-
 ETL_STATE_SCHEMA = pa.schema(
     [
         pa.field("status", pa.string(), nullable=False),
@@ -53,66 +41,134 @@ ETL_STATE_SCHEMA = pa.schema(
 )
 
 
-def test_compile_ddl_wt_landing_fixes_key_order_and_distribution():
+def test_compile_ddl_explicit_keys_buckets_properties_and_not_null_keys():
     from dldb.doris.schema import compile_create_table_plan
 
+    # Custom test table name (not in KNOWN_TABLE_INDEX_COLS) must use explicit keys and NOT NULL key columns
     plan = compile_create_table_plan(
-        table_name="wt_landing",
+        table_name="test_case1_landing",
         schema=WT_LANDING_SCHEMA,
-        partition_column="sub_job_id",
-        partition_type="HASH",
-        partitions=128,
+        unique_keys=["job_id", "id"],
+        distribution_keys=["job_id"],
+        buckets=64,
+        properties={"group_commit_interval_ms": "200"},
     )
     assert plan.unique_keys == ("job_id", "id")
-    assert plan.distribution_keys == ("job_id", "id")
-    assert plan.has_dldb_bucket is True
-    # Key columns must come first in physical DDL and use VARCHAR(1024), never STRING
-    assert "`job_id` VARCHAR(1024) NULL" in plan.ddl_sql
+    assert plan.distribution_keys == ("job_id",)
+    assert plan.buckets == 64
+    # Even though job_id is nullable=True in WT_LANDING_SCHEMA, Doris UNIQUE KEY must be NOT NULL
+    assert "`job_id` VARCHAR(1024) NOT NULL" in plan.ddl_sql
     assert "`id` VARCHAR(1024) NOT NULL" in plan.ddl_sql
     assert plan.ddl_sql.index("`job_id` VARCHAR(1024)") < plan.ddl_sql.index("`dataset_type` STRING")
-    assert "`__dldb_bucket` SMALLINT NOT NULL" in plan.ddl_sql
+    assert "__dldb_bucket" not in plan.ddl_sql
     assert "`messages` STRING" in plan.ddl_sql
     assert "`tags` ARRAY<STRING>" in plan.ddl_sql
     assert "UNIQUE KEY(`job_id`, `id`)" in plan.ddl_sql
-    assert "DISTRIBUTED BY HASH(`job_id`, `id`)" in plan.ddl_sql
+    assert "DISTRIBUTED BY HASH(`job_id`) BUCKETS 64" in plan.ddl_sql
     assert '"enable_unique_key_merge_on_write" = "true"' in plan.ddl_sql
-    assert '"compression" = "ZSTD"' in plan.ddl_sql
-    assert '"inverted_index_storage_format" = "V2"' in plan.ddl_sql
-    assert '"group_commit_data_bytes" = "67108864"' in plan.ddl_sql
-    assert "NGRAM_BF" not in plan.ddl_sql
+    assert '"group_commit_interval_ms" = "200"' in plan.ddl_sql
 
 
-def test_compile_ddl_wt_env_config_uses_env_id_distribution_and_job_id_index():
+def test_compile_ddl_rejects_invalid_configs_and_legacy_logical_partitions():
     from dldb.doris.schema import compile_create_table_plan
 
-    plan = compile_create_table_plan(
-        table_name="wt_env_config",
-        schema=WT_ENV_CONFIG_SCHEMA,
-        partition_column="job_id",
-        partition_type="HASH",
-        partitions=128,
+    # Reject logical HASH / partition_column on Doris
+    with pytest.raises(ValueError, match="logical partition_column"):
+        compile_create_table_plan(
+            table_name="wt_landing",
+            schema=WT_LANDING_SCHEMA,
+            partition_column="sub_job_id",
+            partition_type="HASH",
+            partitions=128,
+            unique_keys=["job_id", "id"],
+        )
+
+    # Reject distribution_keys not subset of unique_keys
+    with pytest.raises(ValueError, match="subset of unique_keys"):
+        compile_create_table_plan(
+            table_name="wt_landing",
+            schema=WT_LANDING_SCHEMA,
+            unique_keys=["job_id", "id"],
+            distribution_keys=["sub_job_id"],
+            buckets=16,
+        )
+
+    # Reject disabling Merge-on-Write
+    with pytest.raises(ValueError, match="enable_unique_key_merge_on_write"):
+        compile_create_table_plan(
+            table_name="wt_landing",
+            schema=WT_LANDING_SCHEMA,
+            unique_keys=["job_id", "id"],
+            properties={"enable_unique_key_merge_on_write": "false"},
+        )
+
+    # Reject missing unique_keys when schema has no 'id' column
+    no_id_schema = pa.schema(
+        [
+            pa.field("job_id", pa.string(), nullable=False),
+            pa.field("session_id", pa.string(), nullable=False),
+        ]
     )
-    assert plan.unique_keys == ("env_id",)
-    assert plan.distribution_keys == ("env_id",)
-    assert "UNIQUE KEY(`env_id`)" in plan.ddl_sql
-    assert "DISTRIBUTED BY HASH(`env_id`)" in plan.ddl_sql
-    assert "(`job_id`) USING INVERTED" in plan.ddl_sql
+    with pytest.raises(ValueError, match="requires explicit unique_keys"):
+        compile_create_table_plan(table_name="custom_metrics", schema=no_id_schema)
+
+    # Reject float column in unique_keys
+    with pytest.raises(ValueError, match="unsupported Doris key type"):
+        compile_create_table_plan(
+            table_name="bad_key_tbl",
+            schema=WT_LANDING_SCHEMA,
+            unique_keys=["reward"],
+        )
 
 
-def test_compile_ddl_etl_state_infers_id_unique_key_when_omitted():
+def test_compile_ddl_etl_state_defaults_to_id_when_unpartitioned():
     from dldb.doris.schema import compile_create_table_plan
 
     plan = compile_create_table_plan(
         table_name="wt_etl_watermark_state",
         schema=ETL_STATE_SCHEMA,
-        partition_column=None,
-        partition_type="VALUE",
-        partitions=-1,
     )
     assert plan.unique_keys == ("id",)
     assert plan.distribution_keys == ("id",)
-    assert plan.has_dldb_bucket is False
+    assert "`id` VARCHAR(1024) NOT NULL" in plan.ddl_sql
     assert plan.ddl_sql.index("`id` VARCHAR(1024)") < plan.ddl_sql.index("`status` STRING")
+
+
+@pytest.mark.doris_e2e
+def test_e2e_create_table_never_drops_existing_physical_table_in_create_mode(doris_session):
+    # Simulate an existing physical table in Doris that is NOT registered in __dldb_information_schema
+    doris_session.client.execute(
+        """
+        CREATE TABLE `preexisting_tbl` (
+            `id` VARCHAR(64) NOT NULL,
+            `val` STRING NULL
+        ) UNIQUE KEY(`id`)
+        DISTRIBUTED BY HASH(`id`) BUCKETS 2
+        PROPERTIES ("enable_unique_key_merge_on_write" = "true")
+        """
+    )
+    doris_session.client.execute("INSERT INTO `preexisting_tbl` VALUES ('k1', 'must-survive')")
+
+    # mode='create' MUST fail and MUST NOT drop `preexisting_tbl`!
+    with pytest.raises(ValueError, match="already exists"):
+        doris_session.create_table(
+            "preexisting_tbl",
+            ETL_STATE_SCHEMA,
+            mode="create",
+        )
+    rows, _ = doris_session.client.query_tuples("SELECT `id`, `val` FROM `preexisting_tbl`")
+    assert rows == [("k1", "must-survive")]
+
+    # Explicit mode='overwrite' replaces the table cleanly
+    doris_session.create_table(
+        "preexisting_tbl",
+        ETL_STATE_SCHEMA,
+        mode="overwrite",
+        unique_keys=["id"],
+        buckets=4,
+    )
+    assert doris_session.get_schema("preexisting_tbl") == ETL_STATE_SCHEMA
+    assert doris_session.count_rows("preexisting_tbl") == 0
 
 
 @pytest.mark.doris_e2e
@@ -120,36 +176,32 @@ def test_e2e_create_table_strict_schema_roundtrip_and_modes(doris_session):
     doris_session.create_table(
         "wt_landing",
         WT_LANDING_SCHEMA,
-        partition_column="sub_job_id",
-        partition_type="HASH",
-        partitions=128,
+        unique_keys=["job_id", "id"],
+        distribution_keys=["job_id", "id"],
+        buckets=8,
     )
     assert doris_session.table_exists("wt_landing") is True
     assert "wt_landing" in doris_session.list_tables()
     assert "__dldb_information_schema" not in doris_session.list_tables()
 
-    # Strict pa.Schema equality check (exact column order, large_string, nullable)
+    # Logical Arrow schema (including nullable=True on job_id & large_string) round-trips identically
     actual_schema = doris_session.get_schema("wt_landing")
     assert actual_schema == WT_LANDING_SCHEMA
 
-    # Duplicate create in mode='create' must raise ValueError
     with pytest.raises(ValueError, match="already exists"):
         doris_session.create_table(
             "wt_landing",
             WT_LANDING_SCHEMA,
             mode="create",
-            partition_column="sub_job_id",
-            partition_type="HASH",
-            partitions=128,
+            unique_keys=["job_id", "id"],
         )
 
-    # Overwrite mode succeeds
+    # Simple state table without explicit unique_keys defaults to UNIQUE KEY(id)
     doris_session.create_table("etl_state", ETL_STATE_SCHEMA)
     assert doris_session.get_schema("etl_state") == ETL_STATE_SCHEMA
     doris_session.create_table("etl_state", ETL_STATE_SCHEMA, mode="overwrite")
     assert doris_session.get_schema("etl_state") == ETL_STATE_SCHEMA
 
-    # add_columns updates both physical Doris table and stored Arrow schema
     doris_session.add_columns("etl_state", [pa.field("extra_note", pa.large_string())])
     updated = doris_session.get_schema("etl_state")
     assert updated.field("extra_note").type == pa.large_string()

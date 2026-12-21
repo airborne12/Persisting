@@ -6,7 +6,6 @@ from dataclasses import dataclass, replace
 from typing import Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
-
 DORIS_SCHEMES = {"doris", "doris+mysql", "doris+flight"}
 DEFAULT_QUERY_PORT = 9030
 DEFAULT_HTTP_PORT = 8030
@@ -14,6 +13,7 @@ DEFAULT_FLIGHT_PORT = 8070
 DEFAULT_BE_FLIGHT_PORT = 8050
 DEFAULT_PARTIAL_SEMI_JOIN_MAX_ROWS = 500
 DEFAULT_GROUP_COMMIT_MAX_BYTES = 8 * 1024 * 1024
+DEFAULT_VISIBILITY_TIMEOUT_S = 60.0
 
 
 def is_doris_uri(uri: str) -> bool:
@@ -56,6 +56,7 @@ class DorisConnectionConfig:
     group_commit_max_bytes: int = DEFAULT_GROUP_COMMIT_MAX_BYTES
     stream_load_format: str = "arrow"
     partial_semi_join_max_rows: int = DEFAULT_PARTIAL_SEMI_JOIN_MAX_ROWS
+    visibility_timeout_s: float = DEFAULT_VISIBILITY_TIMEOUT_S
     enable_flight_sql: bool = True
     pin_db: bool = False
 
@@ -114,6 +115,14 @@ class DorisConnectionConfig:
             _q_int("partial_semi_join_max_rows", DEFAULT_PARTIAL_SEMI_JOIN_MAX_ROWS)
             or DEFAULT_PARTIAL_SEMI_JOIN_MAX_ROWS
         )
+        raw_vis_timeout = qs.get("visibility_timeout_s")
+        visibility_timeout_s = (
+            float(raw_vis_timeout[-1])
+            if (raw_vis_timeout and raw_vis_timeout[-1] != "")
+            else DEFAULT_VISIBILITY_TIMEOUT_S
+        )
+        if visibility_timeout_s <= 0:
+            raise ValueError(f"visibility_timeout_s must be > 0, got {visibility_timeout_s}")
 
         raw_db = parsed.path.strip("/")
         if raw_db:
@@ -139,6 +148,7 @@ class DorisConnectionConfig:
             group_commit_max_bytes=group_commit_max_bytes,
             stream_load_format=stream_load_format,
             partial_semi_join_max_rows=partial_semi_join_max_rows,
+            visibility_timeout_s=visibility_timeout_s,
             enable_flight_sql=enable_flight_sql,
             pin_db=pin_db,
         )
