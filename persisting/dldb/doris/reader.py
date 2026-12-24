@@ -10,8 +10,11 @@ import sqlglot
 from dldb.doris.catalog import DorisCatalog, DorisSchemaRecord
 from dldb.doris.client import DorisClient, quote_ident
 from dldb.doris.dialect import build_doris_where_clause, transpile_predicate_to_doris
-from dldb.doris.dml import reject_doris_partition_arg
+from dldb.doris.dml import ensure_partition_allowed
+from dldb.doris.partitioning import validate_hash_partition_id
+from dldb.doris.schema import HIDDEN_BUCKET_COL
 from dldb.doris.snapshot import SessionSnapshotCache, SnapshotSignature
+from dldb.utils import filter_values
 from sqlglot import exp
 
 STRONG_READ_WITH_TOPN_HINT = (
@@ -236,7 +239,7 @@ def _match_lexicographic_cursor(
             if rest_vals is not None:
                 return (v0,) + rest_vals
 
-    # Form C: Flattened DNF `(c0 > v0) OR (c0 = v0 AND c1 > v1) OR (c0 = v0 AND c1 = v1 AND c2 > v2)`
+    # Form C: Flattened DNF `(c0 > v0) OR (c0 = v0 AND c1 > v1) OR ...`
     or_branches = _flatten_bool_chain(node, exp.Or)
     if len(or_branches) == k:
         extracted: List[Any] = [None] * k
@@ -335,6 +338,65 @@ def _filter_arrow_after_cursor(
     return table.filter(clean_mask)
 
 
+def resolve_partition_filter_clauses(
+    *,
+    client: DorisClient,
+    rec: DorisSchemaRecord,
+    partitions: Optional[Sequence[Any]],
+    partition_cond: Optional[str],
+    api: str,
+    stream_loader: Any = None,
+) -> Tuple[Optional[List[int]], Optional[str], Optional[List[Any]], Optional[str]]:
+    if partitions is None and partition_cond is None:
+        return None, None, None, None
+
+    if not rec.is_partitioned:
+        raise ValueError(
+            f"Doris native table {rec.table_name!r} uses distribution pruning and does not accept "
+            f"logical partitions or partition_cond in {api}()"
+        )
+
+    if partitions is not None and len(partitions) > 0 and partition_cond is not None:
+        raise AssertionError("partition_cond is not supported with partitions")
+
+    hash_buckets: Optional[List[int]] = None
+    val_col: Optional[str] = None
+    val_parts: Optional[List[Any]] = None
+    resolved_part_cond: Optional[str] = None
+
+    if partitions is not None:
+        if rec.has_dldb_bucket:
+            hash_buckets = [
+                validate_hash_partition_id(int(p), rec.partitions, error_cls=ValueError)
+                for p in partitions
+            ]
+        else:
+            val_col = rec.partition_column
+            val_parts = list(partitions)
+
+    if partition_cond:
+        if stream_loader is not None:
+            stream_loader.flush_pending(rec.table_name)
+        if rec.partition_column and not rec.has_dldb_bucket:
+            if "partition" in partition_cond and rec.partition_column != "partition":
+                all_vals = [
+                    str(r[0])
+                    for r in client.query_tuples(
+                        f"SELECT {STRONG_READ_WITH_TOPN_HINT}DISTINCT {quote_ident(rec.partition_column)} "
+                        f"FROM {quote_ident(rec.table_name)}"
+                    )[0]
+                    if r[0] is not None
+                ]
+                val_col = rec.partition_column
+                val_parts = list(filter_values(all_vals, partition_cond, column_name="partition"))
+            else:
+                resolved_part_cond = partition_cond
+        else:
+            resolved_part_cond = partition_cond
+
+    return hash_buckets, val_col, val_parts, resolved_part_cond
+
+
 class _TableStatsShim:
     """Real Doris table statistics accessor for `session._get_table(tbl).table.stats()`."""
 
@@ -354,7 +416,7 @@ class _TableStatsShim:
 
 
 class DorisLogicalTable:
-    """Logical table handle returned by session._get_table(table_name)."""
+    """Logical table handle returned by `session._get_table(table_name)`."""
 
     def __init__(
         self,
@@ -364,9 +426,9 @@ class DorisLogicalTable:
         self.session = session
         self.record = record
         self.raw_table_name = record.table_name
-        self.partition_column = ""
-        self.partition_type = ""
-        self.partitions = -1
+        self.partition_column = record.partition_column
+        self.partition_type = record.partition_type
+        self.partitions = record.partitions
         self.tables: dict[Any, Any] = {}
         self.table = _TableStatsShim(self)
 
@@ -376,9 +438,25 @@ class DorisLogicalTable:
         return fresh.schema if fresh is not None else self.record.schema
 
     def list_partitions(self) -> List[Any]:
-        raise NotImplementedError(
-            "Doris backend uses native tablet distribution and does not expose logical list_partitions()"
+        rec = self.session.schema_table.get(self.raw_table_name) or self.record
+        if not rec.is_partitioned:
+            raise NotImplementedError(
+                "Doris native table uses tablet distribution and does not expose logical list_partitions()"
+            )
+        self.session.stream_loader.flush_pending(self.raw_table_name)
+        if rec.has_dldb_bucket:
+            rows, _ = self.session.client.query_tuples(
+                f"SELECT {STRONG_READ_WITH_TOPN_HINT}DISTINCT {quote_ident(HIDDEN_BUCKET_COL)} "
+                f"FROM {quote_ident(rec.table_name)}"
+            )
+            return sorted(int(r[0]) for r in rows if r[0] is not None)
+
+        rows, _ = self.session.client.query_tuples(
+            f"SELECT {STRONG_READ_WITH_TOPN_HINT}DISTINCT {quote_ident(rec.partition_column)} "
+            f"FROM {quote_ident(rec.table_name)} "
+            f"ORDER BY {quote_ident(rec.partition_column)}"
         )
+        return [r[0] for r in rows if r[0] is not None]
 
     def count_rows(self, partition: Any = None) -> int:
         self.session.stream_loader.flush_pending(self.raw_table_name)
@@ -398,9 +476,26 @@ def execute_count_rows(
     partition: Any = None,
 ) -> int:
     _ = catalog
-    reject_doris_partition_arg(partition, "count_rows")
+    if partition is None:
+        rows, _ = client.query_tuples(
+            f"SELECT {STRONG_READ_WITH_TOPN_HINT}COUNT(*) FROM {quote_ident(rec.table_name)}"
+        )
+        return int(rows[0][0]) if rows else 0
+
+    ensure_partition_allowed(rec, partition, "count_rows", error_cls=ValueError)
+    if rec.has_dldb_bucket:
+        b = int(partition)
+        rows, _ = client.query_tuples(
+            f"SELECT {STRONG_READ_WITH_TOPN_HINT}COUNT(*) "
+            f"FROM {quote_ident(rec.table_name)} WHERE {quote_ident(HIDDEN_BUCKET_COL)} = %s",
+            (b,),
+        )
+        return int(rows[0][0]) if rows else 0
+
     rows, _ = client.query_tuples(
-        f"SELECT {STRONG_READ_WITH_TOPN_HINT}COUNT(*) FROM {quote_ident(rec.table_name)}"
+        f"SELECT {STRONG_READ_WITH_TOPN_HINT}COUNT(*) "
+        f"FROM {quote_ident(rec.table_name)} WHERE {quote_ident(rec.partition_column)} = %s",
+        (partition,),
     )
     return int(rows[0][0]) if rows else 0
 
@@ -423,11 +518,14 @@ def execute_filter(
     stream_loader: Any = None,
 ) -> pd.DataFrame:
     _ = catalog
-    if partitions is not None or partition_cond is not None:
-        raise ValueError(
-            "Doris backend uses native distribution pruning and does not accept "
-            "logical partitions or partition_cond in filter()"
-        )
+    hash_buckets, val_col, val_parts, resolved_part_cond = resolve_partition_filter_clauses(
+        client=client,
+        rec=rec,
+        partitions=partitions,
+        partition_cond=partition_cond,
+        api="filter",
+        stream_loader=stream_loader,
+    )
 
     target_schema = _projected_schema(rec.schema, columns)
     if len(target_schema) == 0:
@@ -435,7 +533,13 @@ def execute_filter(
 
     order_cols, asc_tuple = normalize_order_spec(order_by, ascending)
     order_clause = build_order_by_clause(order_cols, asc_tuple)
-    where_sql = build_doris_where_clause(query)
+    where_sql = build_doris_where_clause(
+        query,
+        hash_buckets=hash_buckets,
+        value_partition_col=val_col,
+        value_partitions=val_parts,
+        partition_cond=resolved_part_cond,
+    )
 
     # Ensure snapshot columns include any schema order_by columns needed for in-memory cursor evaluation.
     snap_col_names = list(target_schema.names)
@@ -472,7 +576,13 @@ def execute_filter(
             split = _try_split_cursor_predicate(query, order_cols, asc_tuple)
             if split is not None:
                 base_query_str, cursor_vals = split
-                base_where_sql = build_doris_where_clause(base_query_str)
+                base_where_sql = build_doris_where_clause(
+                    base_query_str,
+                    hash_buckets=hash_buckets,
+                    value_partition_col=val_col,
+                    value_partitions=val_parts,
+                    partition_cond=resolved_part_cond,
+                )
                 base_sig = SnapshotSignature(
                     table_name=rec.table_name,
                     where_sql=base_where_sql,

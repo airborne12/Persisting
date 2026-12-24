@@ -69,21 +69,116 @@ def test_compile_ddl_explicit_keys_buckets_properties_and_not_null_keys():
     assert '"group_commit_interval_ms" = "200"' in plan.ddl_sql
 
 
-def test_compile_ddl_rejects_invalid_configs_and_legacy_logical_partitions():
+def test_compile_ddl_dual_mode_hash_vs_native_and_keys_type():
     from dldb.doris.schema import compile_create_table_plan
 
-    # Reject logical HASH / partition_column on Doris
-    with pytest.raises(ValueError, match="logical partition_column"):
+    # 1. Customer §2.1 dual-mode DDL: logical HASH partitions=128 separate from physical buckets=64
+    hash_plan = compile_create_table_plan(
+        table_name="wt_landing",
+        schema=WT_LANDING_SCHEMA,
+        partition_column="sub_job_id",
+        partition_type="HASH",
+        partitions=128,
+        unique_keys=["job_id", "id"],
+        distribution_keys=["job_id", "id"],
+        buckets=64,
+    )
+    assert hash_plan.has_dldb_bucket is True
+    assert hash_plan.unique_keys == ("job_id", "id")
+    assert hash_plan.distribution_keys == ("job_id", "id")
+    assert hash_plan.buckets == 64
+    assert '`__dldb_bucket` SMALLINT NOT NULL DEFAULT "0"' in hash_plan.ddl_sql
+    # No inverted index should be created on low-cardinality __dldb_bucket
+    assert "__dldb_bucket_idx" not in hash_plan.ddl_sql
+    assert "idx___dldb_bucket" not in hash_plan.ddl_sql
+    assert "DISTRIBUTED BY HASH(`job_id`, `id`) BUCKETS 64" in hash_plan.ddl_sql
+
+    # 2. Known table profiles protect wt_landing and wt_env_config when unique_keys is omitted
+    landing_native_default = compile_create_table_plan(
+        table_name="wt_landing",
+        schema=WT_LANDING_SCHEMA,
+    )
+    assert landing_native_default.has_dldb_bucket is False
+    assert landing_native_default.unique_keys == ("job_id", "id")
+    assert "__dldb_bucket" not in landing_native_default.ddl_sql
+
+    env_schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False),
+            pa.field("env_id", pa.string(), nullable=False),
+            pa.field("job_id", pa.string(), nullable=False),
+            pa.field("finished", pa.bool_(), nullable=False),
+        ]
+    )
+    env_plan = compile_create_table_plan(table_name="wt_env_config", schema=env_schema)
+    assert env_plan.unique_keys == ("env_id",)
+    assert env_plan.distribution_keys == ("env_id",)
+
+    # 3. keys_type support (UNIQUE / DUPLICATE / AGGREGATE) and property passthrough
+    dup_plan = compile_create_table_plan(
+        table_name="log_events",
+        schema=ETL_STATE_SCHEMA,
+        keys_type="DUPLICATE KEY",
+        unique_keys=["id"],
+        buckets=8,
+    )
+    assert dup_plan.keys_type == "DUPLICATE"
+    assert "DUPLICATE KEY(`id`)" in dup_plan.ddl_sql
+    assert "enable_unique_key_merge_on_write" not in dup_plan.ddl_sql
+
+    agg_plan = compile_create_table_plan(
+        table_name="agg_events",
+        schema=ETL_STATE_SCHEMA,
+        keys_type="AGGREGATE",
+        unique_keys=["id"],
+        buckets=4,
+    )
+    assert agg_plan.keys_type == "AGGREGATE"
+    assert "AGGREGATE KEY(`id`)" in agg_plan.ddl_sql
+    assert "`status` STRING REPLACE NOT NULL" in agg_plan.ddl_sql
+
+    override_mow = compile_create_table_plan(
+        table_name="custom_mow_off",
+        schema=ETL_STATE_SCHEMA,
+        unique_keys=["id"],
+        properties={"enable_unique_key_merge_on_write": "false", "replication_num": "1"},
+    )
+    assert '"enable_unique_key_merge_on_write" = "false"' in override_mow.ddl_sql
+    assert '"replication_num" = "1"' in override_mow.ddl_sql
+
+
+def test_compile_ddl_rejects_invalid_configs():
+    from dldb.doris.schema import compile_create_table_plan
+
+    # Reject HASH without partition_column or with non-positive partitions
+    with pytest.raises(ValueError, match="partition_column"):
         compile_create_table_plan(
-            table_name="wt_landing",
+            table_name="bad_hash",
             schema=WT_LANDING_SCHEMA,
-            partition_column="sub_job_id",
             partition_type="HASH",
             partitions=128,
             unique_keys=["job_id", "id"],
         )
+    with pytest.raises(ValueError, match="partitions"):
+        compile_create_table_plan(
+            table_name="bad_hash_n",
+            schema=WT_LANDING_SCHEMA,
+            partition_column="sub_job_id",
+            partition_type="HASH",
+            partitions=0,
+            unique_keys=["job_id", "id"],
+        )
 
-    # Reject distribution_keys not subset of unique_keys
+    # Reject unsupported keys_type
+    with pytest.raises(ValueError, match="keys_type"):
+        compile_create_table_plan(
+            table_name="bad_keys_type",
+            schema=ETL_STATE_SCHEMA,
+            keys_type="PRIMARY",
+            unique_keys=["id"],
+        )
+
+    # Reject distribution_keys not subset of unique_keys on UNIQUE table
     with pytest.raises(ValueError, match="subset of unique_keys"):
         compile_create_table_plan(
             table_name="wt_landing",
@@ -91,15 +186,6 @@ def test_compile_ddl_rejects_invalid_configs_and_legacy_logical_partitions():
             unique_keys=["job_id", "id"],
             distribution_keys=["sub_job_id"],
             buckets=16,
-        )
-
-    # Reject disabling Merge-on-Write
-    with pytest.raises(ValueError, match="enable_unique_key_merge_on_write"):
-        compile_create_table_plan(
-            table_name="wt_landing",
-            schema=WT_LANDING_SCHEMA,
-            unique_keys=["job_id", "id"],
-            properties={"enable_unique_key_merge_on_write": "false"},
         )
 
     # Reject missing unique_keys when schema has no 'id' column
@@ -119,6 +205,69 @@ def test_compile_ddl_rejects_invalid_configs_and_legacy_logical_partitions():
             schema=WT_LANDING_SCHEMA,
             unique_keys=["reward"],
         )
+
+
+def test_offline_create_table_catalog_miss_physical_exists_never_drops():
+    """P0 2.1 offline regression: physical table exists while catalog misses -> create must NEVER issue DROP."""
+    from unittest.mock import MagicMock
+
+    import dldb
+
+    session = dldb.connect("doris://root:@127.0.0.1:9030/test_db", _lazy_connect=True)
+    executed_sqls: list[str] = []
+    physical_tables = {"orphan_tbl"}
+    catalog_rows: list[dict] = []
+
+    def fake_execute(sql: str, params=None) -> int:
+        executed_sqls.append(sql.strip())
+        if sql.strip().upper().startswith("DROP TABLE"):
+            physical_tables.discard("orphan_tbl")
+        elif sql.strip().upper().startswith("CREATE TABLE `ORPHAN_TBL`"):
+            physical_tables.add("orphan_tbl")
+        return 1
+
+    def fake_query_tuples(sql: str, params=None):
+        if sql.strip().upper().startswith("SHOW TABLES"):
+            return [(t,) for t in sorted(physical_tables)], ["Tables_in_test_db"]
+        return [], []
+
+    def fake_query_dicts(sql: str, params=None):
+        if "__dldb_information_schema" in sql:
+            return list(catalog_rows)
+        return []
+
+    session.client.execute = MagicMock(side_effect=fake_execute)
+    session.client.query_tuples = MagicMock(side_effect=fake_query_tuples)
+    session.client.query_dicts = MagicMock(side_effect=fake_query_dicts)
+
+    # 1. Default mode="create" sees physical table even when catalog is empty, raises ValueError, and NEVER drops!
+    with pytest.raises(ValueError, match="already exists"):
+        session.create_table("orphan_tbl", ETL_STATE_SCHEMA, mode="create")
+
+    assert not any("DROP TABLE" in s.upper() for s in executed_sqls)
+    assert "orphan_tbl" in physical_tables
+
+    # 2. Explicit mode="overwrite" is allowed to DROP and recreate cleanly
+    session.create_table(
+        "orphan_tbl",
+        ETL_STATE_SCHEMA,
+        mode="overwrite",
+        unique_keys=["id"],
+        buckets=4,
+    )
+    drop_indices = [i for i, s in enumerate(executed_sqls) if "DROP TABLE" in s.upper()]
+    create_indices = [
+        i for i, s in enumerate(executed_sqls) if s.upper().startswith("CREATE TABLE `ORPHAN_TBL`")
+    ]
+    assert len(drop_indices) == 1
+    assert len(create_indices) == 1
+    assert drop_indices[0] < create_indices[0]
+
+    # 3. Subsequent mode="create" when catalog hits also raises without issuing another DROP
+    executed_sqls.clear()
+    with pytest.raises(ValueError, match="already exists"):
+        session.create_table("orphan_tbl", ETL_STATE_SCHEMA, mode="create")
+    assert not any("DROP TABLE" in s.upper() for s in executed_sqls)
 
 
 def test_compile_ddl_etl_state_defaults_to_id_when_unpartitioned():

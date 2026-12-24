@@ -11,6 +11,19 @@ import pytest
 from loguru import logger
 
 
+def test_parse_compaction_rowsets_doris_41_and_42_formats():
+    from dldb.doris.maintenance import _parse_compaction_rowsets
+
+    rowsets = [
+        "[0-1] 0 DATA NONOVERLAPPING 0200000000000001a 0 B",
+        "[2-2] 1 DATA NONOVERLAPPING 0200000000000002b 1.50 KB",
+        "[3-3] 2 DATA OVERLAPPING 0200000000000003c 2.00 KB level=0 [0,1]",
+    ]
+    total_bytes, non_empty = _parse_compaction_rowsets(rowsets)
+    assert non_empty == 2
+    assert total_bytes == int(1.5 * 1024 + 2.0 * 1024)
+
+
 @pytest.mark.doris_e2e
 def test_e2e_real_table_stats_index_coverage_and_unsupported_ops(doris_session):
     schema = pa.schema(
@@ -67,15 +80,14 @@ def test_e2e_real_table_stats_index_coverage_and_unsupported_ops(doris_session):
     assert all(c.num_indexed_rows == 2 and c.num_unindexed_rows == 0 and c.fully_indexed for c in cov)
     assert doris_session.has_unindexed("ht") is False
 
-    # Lance-specific manual compaction/GC/per-bucket ops must explicitly raise NotImplementedError
-    with pytest.raises(NotImplementedError):
-        doris_session.compact_files("ht")
-    with pytest.raises(NotImplementedError):
-        doris_session.cleanup_old_versions("ht", cleanup_older_than=timedelta(hours=24))
-    with pytest.raises(NotImplementedError):
-        doris_session.optimize_indices("ht")
-    with pytest.raises(NotImplementedError):
-        doris_session.optimize("ht")
+    # Manual Lance maintenance calls succeed as safe no-ops at table level, but reject partition= on Native tables
+    assert doris_session.compact_files("ht") is None
+    cleanup_stats = doris_session.cleanup_old_versions("ht", cleanup_older_than=timedelta(hours=24))
+    assert cleanup_stats.old_versions == 0
+    assert doris_session.optimize_indices("ht") is None
+    assert doris_session.optimize("ht") is None
+    with pytest.raises(ValueError, match="partition"):
+        doris_session.optimize("ht", partition=0)
     with pytest.raises(NotImplementedError):
         doris_session.partition_status("ht", partition=0)
     with pytest.raises(NotImplementedError):
@@ -144,8 +156,14 @@ def test_e2e_maintain_debug_and_metrics_modes(doris_base_uri):
         assert rec["state"]["fragments"] >= 1
         assert any("api=create_scalar_index" in ln and "event=completed" in ln for ln in lines)
 
-        with pytest.raises(NotImplementedError):
-            dbg.optimize("t")
+        dbg.optimize("t")
+        opt_rec = dbg.last_call
+        assert opt_rec["api"] == "optimize"
+        assert [s["api"] for s in opt_rec["steps"]] == [
+            "compact_files",
+            "cleanup_old_versions",
+            "optimize_indices",
+        ]
     finally:
         logger.remove(hid)
         dbg._drop_database_for_test()

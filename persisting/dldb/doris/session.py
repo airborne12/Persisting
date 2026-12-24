@@ -8,23 +8,25 @@ import pandas as pd
 import pyarrow as pa
 from dldb.doris.catalog import DorisCatalog, DorisSchemaRecord
 from dldb.doris.client import DorisClient, quote_ident
-from dldb.doris.config import DorisConnectionConfig
+from dldb.doris.config import DorisConnectionConfig, DorisEndpointRouter
 from dldb.doris.dialect import transpile_predicate_to_doris
 from dldb.doris.dml import (
+    ensure_partition_allowed,
     execute_add,
     execute_add_from_table,
     execute_delete,
     execute_update,
     execute_upsert,
-    reject_doris_partition_arg,
 )
 from dldb.doris.export import execute_export_parquet
 from dldb.doris.maintenance import (
+    DorisCleanupStats,
     build_debug_snapshot,
     execute_create_fts_index,
     execute_create_scalar_index,
     execute_fts_search,
     execute_list_index_coverage,
+    execute_partition_status,
     list_user_indices,
     query_table_visible_version,
 )
@@ -32,6 +34,7 @@ from dldb.doris.reader import DorisLogicalTable, execute_count_rows, execute_fil
 from dldb.doris.schema import arrow_type_to_doris_sql, compile_create_table_plan
 from dldb.doris.snapshot import SessionSnapshotCache
 from dldb.doris.stream_load import DorisStreamLoader
+from dldb.instrumentation import run_debug_step
 from dldb.metrics import MetricsCollector
 from dldb.session import DEFAULT_COMPACT_BATCH_SIZE, SessionBase
 from dldb.table import IndexCoverage, PartitionStatus
@@ -66,12 +69,17 @@ class DorisSession(SessionBase):
         super().__init__(**kwargs)
         self.doris_config = doris_config
         self.raw_db_name = raw_db_name or doris_config.database
+        self.endpoint_router = DorisEndpointRouter(doris_config)
         self.client = DorisClient(
             doris_config,
             auto_create_db=auto_create_db,
             lazy=_lazy_connect,
+            endpoint_router=self.endpoint_router,
         )
-        self.stream_loader = DorisStreamLoader(doris_config)
+        self.stream_loader = DorisStreamLoader(
+            doris_config,
+            endpoint_router=self.endpoint_router,
+        )
         self.schema_table = DorisCatalog(self.client)
         self.db_conn = _DBConnListTablesShim(self.schema_table)
         self._snapshot_cache = SessionSnapshotCache()
@@ -116,11 +124,11 @@ class DorisSession(SessionBase):
         return rec
 
     def _get_table(self, table_name: str, partition=None) -> DorisLogicalTable:
-        reject_doris_partition_arg(partition, "_get_table")
+        rec = self._require_record(table_name)
+        ensure_partition_allowed(rec, partition, "_get_table", error_cls=ValueError)
         cached = self.tables.get(table_name)
         if cached is not None:
             return cached
-        rec = self._require_record(table_name)
         tbl = DorisLogicalTable(self, rec)
         self.tables[table_name] = tbl
         return tbl
@@ -134,6 +142,7 @@ class DorisSession(SessionBase):
         partition_type: str = "VALUE",
         partitions: int = -1,
         *,
+        keys_type: Optional[str] = None,
         unique_keys: Optional[Sequence[str]] = None,
         distribution_keys: Optional[Sequence[str]] = None,
         buckets: Optional[int] = None,
@@ -153,6 +162,7 @@ class DorisSession(SessionBase):
             distribution_keys=distribution_keys,
             buckets=buckets,
             properties=properties,
+            keys_type=keys_type,
         )
 
         exists_in_catalog = self.schema_table.exist(table_name)
@@ -161,10 +171,13 @@ class DorisSession(SessionBase):
             if exists_in_catalog or exists_physically:
                 raise ValueError(f"Table '{table_name}' already exists")
         else:
-            self.stream_loader.clear_pending(table_name)
-            self.client.execute(f"DROP TABLE IF EXISTS {quote_ident(table_name)} FORCE")
-            self.tables.pop(table_name, None)
-            self._snapshot_cache.invalidate_table(table_name)
+            if exists_in_catalog or exists_physically:
+                self.stream_loader.clear_pending(table_name)
+                self.client.execute(f"DROP TABLE IF EXISTS {quote_ident(table_name)} FORCE")
+                self.tables.pop(table_name, None)
+                self._snapshot_cache.invalidate_table(table_name)
+                if exists_in_catalog:
+                    self.schema_table.drop(table_name)
 
         self.client.execute(plan.ddl_sql)
         rec = self.schema_table.upsert_record(
@@ -174,12 +187,21 @@ class DorisSession(SessionBase):
             distribution_keys=plan.distribution_keys,
             buckets=plan.buckets,
             physical_columns=plan.physical_columns,
+            partition_column=plan.partition_column,
+            partition_type=plan.partition_type,
+            partitions=plan.partitions,
         )
         self.tables[table_name] = DorisLogicalTable(self, rec)
 
     def drop_table(self, table_name: str, partition=None):
-        reject_doris_partition_arg(partition, "drop_table")
-        _ = self._require_record(table_name)
+        rec = self._require_record(table_name)
+        if partition is not None:
+            ensure_partition_allowed(rec, partition, "drop_table", error_cls=ValueError)
+            self.stream_loader.flush_pending(table_name)
+            execute_delete(client=self.client, rec=rec, where="1 = 1", partition=partition)
+            self._snapshot_cache.invalidate_table(table_name)
+            return
+
         self._snapshot_cache.invalidate_table(table_name)
         self.stream_loader.clear_pending(table_name)
         self.client.execute(f"DROP TABLE IF EXISTS {quote_ident(table_name)} FORCE")
@@ -292,6 +314,7 @@ class DorisSession(SessionBase):
             source_rec=source_rec,
             partition=partition,
         )
+        self._snapshot_cache.invalidate_table(table_name)
 
     def upsert(
         self,
@@ -392,7 +415,7 @@ class DorisSession(SessionBase):
 
     def _debug_version(self, table_name: str, partition=None) -> Optional[int]:
         rec = self.schema_table.get(table_name)
-        if rec is None or partition is not None:
+        if rec is None or (not rec.is_partitioned and partition is not None):
             return None
         self.stream_loader.flush_pending(table_name)
         return query_table_visible_version(self.client, rec.table_name)
@@ -471,8 +494,8 @@ class DorisSession(SessionBase):
         )
 
     def list_indices(self, table_name: str, partition=None):
-        reject_doris_partition_arg(partition, "list_indices")
         rec = self._require_record(table_name)
+        ensure_partition_allowed(rec, partition, "list_indices", error_cls=ValueError)
         return list_user_indices(self.client, rec.table_name)
 
     def list_index_coverage(
@@ -505,11 +528,14 @@ class DorisSession(SessionBase):
         return any(not c.fully_indexed for c in cov)
 
     def partition_status(self, table_name: str, *, partition=None) -> PartitionStatus:
-        _ = partition
-        self._require_record(table_name)
-        raise NotImplementedError(
-            "Doris backend uses native tablet distribution without logical HASH buckets; "
-            "partition_status() is not supported on Doris backend"
+        rec = self._require_record(table_name)
+        self.stream_loader.flush_pending(table_name)
+        return execute_partition_status(
+            client=self.client,
+            catalog=self.schema_table,
+            stream_loader=self.stream_loader,
+            rec=rec,
+            partition=partition,
         )
 
     def compact_files(
@@ -521,12 +547,10 @@ class DorisSession(SessionBase):
         max_source_fragments: Optional[int] = None,
         **kwargs,
     ):
-        _ = (partition, batch_size, max_source_fragments, kwargs)
-        self._require_record(table_name)
-        raise NotImplementedError(
-            "Doris manages compaction automatically in the background; "
-            "compact_files() is not supported on Doris backend"
-        )
+        _ = (batch_size, max_source_fragments, kwargs)
+        rec = self._require_record(table_name)
+        ensure_partition_allowed(rec, partition, "compact_files", error_cls=ValueError)
+        return None
 
     def cleanup_old_versions(
         self,
@@ -536,12 +560,10 @@ class DorisSession(SessionBase):
         cleanup_older_than: Optional[timedelta] = None,
         delete_unverified: bool = False,
     ):
-        _ = (partition, cleanup_older_than, delete_unverified)
-        self._require_record(table_name)
-        raise NotImplementedError(
-            "Doris manages version garbage collection automatically; "
-            "cleanup_old_versions() is not supported on Doris backend"
-        )
+        _ = (cleanup_older_than, delete_unverified)
+        rec = self._require_record(table_name)
+        ensure_partition_allowed(rec, partition, "cleanup_old_versions", error_cls=ValueError)
+        return DorisCleanupStats(old_versions=0, bytes_removed=0)
 
     def optimize_indices(
         self,
@@ -555,18 +577,15 @@ class DorisSession(SessionBase):
         max_unindexed_ratio: Optional[float] = None,
     ) -> None:
         _ = (
-            partition,
             retrain,
             num_indices_to_merge,
             index_names,
             max_unindexed_rows,
             max_unindexed_ratio,
         )
-        self._require_record(table_name)
-        raise NotImplementedError(
-            "Doris builds inverted indexes inline on write; "
-            "optimize_indices() is not supported on Doris backend"
-        )
+        rec = self._require_record(table_name)
+        ensure_partition_allowed(rec, partition, "optimize_indices", error_cls=ValueError)
+        return None
 
     def optimize(
         self,
@@ -581,21 +600,37 @@ class DorisSession(SessionBase):
         max_unindexed_rows: Optional[int] = None,
         max_unindexed_ratio: Optional[float] = None,
     ):
-        _ = (
-            partition,
-            cleanup_older_than,
-            delete_unverified,
-            retrain,
-            batch_size,
-            max_source_fragments,
-            max_unindexed_rows,
-            max_unindexed_ratio,
+        rec = self._require_record(table_name)
+        ensure_partition_allowed(rec, partition, "optimize", error_cls=ValueError)
+        run_debug_step(
+            "compact_files",
+            lambda: self.compact_files(
+                table_name,
+                partition=partition,
+                batch_size=batch_size,
+                max_source_fragments=max_source_fragments,
+            ),
         )
-        self._require_record(table_name)
-        raise NotImplementedError(
-            "Doris manages compaction, version GC, and inverted indexes automatically; "
-            "optimize() is not supported on Doris backend"
+        run_debug_step(
+            "cleanup_old_versions",
+            lambda: self.cleanup_old_versions(
+                table_name,
+                partition=partition,
+                cleanup_older_than=cleanup_older_than,
+                delete_unverified=delete_unverified,
+            ),
         )
+        run_debug_step(
+            "optimize_indices",
+            lambda: self.optimize_indices(
+                table_name,
+                partition=partition,
+                retrain=retrain,
+                max_unindexed_rows=max_unindexed_rows,
+                max_unindexed_ratio=max_unindexed_ratio,
+            ),
+        )
+        return None
 
     def export_parquet(
         self,

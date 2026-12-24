@@ -13,6 +13,7 @@ from dldb.doris.reader import (
     _run_select_arrow,
     build_order_by_clause,
     normalize_order_spec,
+    resolve_partition_filter_clauses,
 )
 
 
@@ -33,14 +34,23 @@ def execute_export_parquet(
     s3_properties: Optional[Dict[str, str]] = None,
 ) -> Union[List[str], List[dict]]:
     _ = checkout_latest
-    if partitions is not None or partition_cond is not None:
-        raise ValueError(
-            "Doris backend does not accept logical partitions or partition_cond in export_parquet()"
-        )
+    hash_buckets, val_col, val_parts, resolved_part_cond = resolve_partition_filter_clauses(
+        client=client,
+        rec=rec,
+        partitions=partitions,
+        partition_cond=partition_cond,
+        api="export_parquet",
+    )
 
     target_schema = _projected_schema(rec.schema, columns)
     select_cols_sql = ", ".join(quote_ident(f.name) for f in target_schema)
-    where_sql = build_doris_where_clause(query)
+    where_sql = build_doris_where_clause(
+        query,
+        hash_buckets=hash_buckets,
+        value_partition_col=val_col,
+        value_partitions=val_parts,
+        partition_cond=resolved_part_cond,
+    )
     order_cols, asc_tuple = normalize_order_spec(order_by, ascending)
     order_clause = build_order_by_clause(order_cols, asc_tuple)
 

@@ -5,13 +5,16 @@ import time
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlparse
 
 import pandas as pd
 import pyarrow as pa
+import requests
 from dldb.doris.catalog import DorisCatalog, DorisSchemaRecord
 from dldb.doris.client import DorisClient, quote_ident
 from dldb.doris.dialect import transpile_predicate_to_doris
-from dldb.doris.dml import reject_doris_partition_arg
+from dldb.doris.dml import ensure_partition_allowed
+from dldb.doris.partitioning import validate_hash_partition_id
 from dldb.doris.reader import (
     STRONG_READ_WITH_TOPN_HINT,
     _projected_schema,
@@ -22,8 +25,12 @@ from dldb.doris.schema import index_identifier_for_column
 from dldb.instrumentation import run_debug_step
 from dldb.table import (
     IndexCoverage,
+    PartitionStatus,
+    _coerce_table_statistics,
     _reject_fts_partition,
 )
+
+INTERNAL_INDEX_NAMES = {"idx___dldb_bucket", "__dldb_bucket_idx"}
 
 _SIZE_UNIT_MULTIPLIERS: Dict[str, float] = {
     "": 1.0,
@@ -50,6 +57,12 @@ class DorisIndexConfig:
     name: str
     index_type: str
     columns: List[str]
+
+
+@dataclass(frozen=True)
+class DorisCleanupStats:
+    old_versions: int = 0
+    bytes_removed: int = 0
 
 
 def parse_doris_byte_size(raw: Any) -> int:
@@ -135,7 +148,6 @@ def _ensure_historical_index_built(
     post_alter_job_id: Optional[str],
     timeout_s: float = 60.0,
 ) -> None:
-    # On Doris Cloud, CREATE INDEX spawns a full SCHEMA_CHANGE job that builds inverted indexes on existing data.
     if post_alter_job_id and post_alter_job_id != prev_alter_job_id:
         return
 
@@ -164,7 +176,12 @@ def list_user_indices(client: DorisClient, table_name: str) -> List[DorisIndexCo
         key_name = row.get("Key_name") or row.get("key_name") or ""
         col_name = row.get("Column_name") or row.get("column_name") or ""
         idx_type = row.get("Index_type") or row.get("index_type") or "INVERTED"
-        if not key_name or key_name in seen or key_name.startswith("idx_ngram_"):
+        if (
+            not key_name
+            or key_name in seen
+            or key_name in INTERNAL_INDEX_NAMES
+            or key_name.startswith("idx_ngram_")
+        ):
             continue
         seen.add(key_name)
         out.append(DorisIndexConfig(name=key_name, index_type=idx_type, columns=[col_name]))
@@ -181,7 +198,7 @@ def execute_create_scalar_index(
     wait_timeout: Optional[timedelta] = None,
 ) -> None:
     _ = index_type
-    reject_doris_partition_arg(partition, "create_scalar_index")
+    ensure_partition_allowed(rec, partition, "create_scalar_index", error_cls=ValueError)
     if column not in rec.schema.names:
         raise ValueError(f"Column {column!r} not in schema of {rec.table_name!r}")
 
@@ -347,7 +364,11 @@ def execute_list_index_coverage(
     partition: Any = None,
     index_name: Optional[str] = None,
 ) -> List[IndexCoverage]:
-    reject_doris_partition_arg(partition, "list_index_coverage")
+    if rec.is_partitioned:
+        assert partition is not None, "partition is required for partitioned table"
+        ensure_partition_allowed(rec, partition, "list_index_coverage", error_cls=ValueError)
+    else:
+        ensure_partition_allowed(rec, partition, "list_index_coverage", error_cls=ValueError)
 
     indices = list_user_indices(client, rec.table_name)
     if index_name is not None:
@@ -355,7 +376,9 @@ def execute_list_index_coverage(
     if not indices:
         return []
 
-    row_cnt = execute_count_rows(client=client, catalog=catalog, rec=rec)
+    row_cnt = execute_count_rows(
+        client=client, catalog=catalog, rec=rec, partition=partition
+    )
     unfinished = _unindexed_index_names(client, rec.table_name, {i.name for i in indices})
 
     out: List[IndexCoverage] = []
@@ -364,7 +387,7 @@ def execute_list_index_coverage(
         out.append(
             IndexCoverage(
                 table_name=rec.table_name,
-                partition=None,
+                partition=partition,
                 index_name=idx.name,
                 num_indexed_rows=row_cnt if is_ready else 0,
                 num_unindexed_rows=0 if is_ready else row_cnt,
@@ -387,7 +410,6 @@ def _parse_compaction_rowsets(rowsets: Sequence[str]) -> Tuple[int, int]:
     non_empty_count = 0
     for line in rowsets:
         parts = str(line).strip().split()
-        # Format: `[start-end] <num_segments> DATA <overlap> <rowset_id> <size...>`
         if len(parts) < 6:
             continue
         try:
@@ -396,7 +418,10 @@ def _parse_compaction_rowsets(rowsets: Sequence[str]) -> Tuple[int, int]:
             num_segments = 0
         if num_segments > 0:
             non_empty_count += 1
-        size_txt = " ".join(parts[5:])
+        if len(parts) >= 7 and parts[6] and parts[6].upper() in _SIZE_UNIT_MULTIPLIERS:
+            size_txt = f"{parts[5]} {parts[6]}"
+        else:
+            size_txt = parts[5]
         total_bytes += parse_doris_byte_size(size_txt)
     return total_bytes, non_empty_count
 
@@ -408,7 +433,7 @@ def query_table_physical_stats(
     table_name: str,
     row_cnt: int,
 ) -> Tuple[int, int]:
-    """Query real physical `(total_bytes, num_fragments)` from Doris FE & BE tablet metadata."""
+    """Query real physical `(total_bytes, num_fragments)` from Doris FE & reachable BE metadata."""
     show_data_bytes = 0
     data_rows = client.query_dicts(f"SHOW DATA FROM {quote_ident(table_name)}")
     for row in data_rows:
@@ -434,14 +459,20 @@ def query_table_physical_stats(
         if url:
             compaction_urls.append(url)
 
-    http = stream_loader._get_http_session() if stream_loader is not None else None
+    skip_be_http = (
+        client._compaction_http_disabled
+        or client.endpoint_router.is_vip_mode()
+    )
+    http = stream_loader._get_http_session() if (stream_loader is not None and not skip_be_http) else None
     if http is not None and compaction_urls:
         rowset_bytes = 0
         non_empty_rowsets = 0
         all_ok = True
+        probe_s = min(1.5, client.config.be_probe_timeout_s)
+        be_auth = (client.config.user, client.config.password)
         for url in compaction_urls:
             try:
-                resp = http.get(url, timeout=(1.5, 2.0))
+                resp = http.get(url, auth=be_auth, timeout=(probe_s, 2.0))
                 if resp.status_code != 200:
                     all_ok = False
                     break
@@ -449,6 +480,13 @@ def query_table_physical_stats(
                 b_cnt, r_cnt = _parse_compaction_rowsets(payload.get("rowsets") or [])
                 rowset_bytes += b_cnt
                 non_empty_rowsets += r_cnt
+            except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError):
+                client._compaction_http_disabled = True
+                url_host = urlparse(url).hostname or ""
+                if url_host and url_host != client.config.host:
+                    client.endpoint_router.mark_vip()
+                all_ok = False
+                break
             except Exception:
                 all_ok = False
                 break
@@ -496,6 +534,73 @@ def query_table_statistics_dict(
     }
 
 
+def execute_partition_status(
+    *,
+    client: DorisClient,
+    catalog: DorisCatalog,
+    stream_loader: Any,
+    rec: DorisSchemaRecord,
+    partition: Any,
+) -> PartitionStatus:
+    if not rec.has_dldb_bucket:
+        raise NotImplementedError(
+            f"partition_status() is only supported for HASH tables on Doris backend, not {rec.table_name!r}"
+        )
+    if partition is None:
+        raise ValueError("partition is required for partition_status()")
+
+    b = validate_hash_partition_id(int(partition), rec.partitions, error_cls=ValueError)
+    row_cnt = execute_count_rows(client=client, catalog=catalog, rec=rec, partition=b)
+    if row_cnt <= 0:
+        return PartitionStatus(
+            table_name=rec.table_name,
+            partition=b,
+            partitions=rec.partitions,
+            materialized=False,
+            version=None,
+            stats=None,
+            coverage=[],
+        )
+
+    ver = query_table_visible_version(client, rec.table_name)
+    cov = execute_list_index_coverage(client=client, catalog=catalog, rec=rec, partition=b)
+    total_bytes, num_fragments = query_table_physical_stats(
+        client=client,
+        stream_loader=stream_loader,
+        table_name=rec.table_name,
+        row_cnt=row_cnt,
+    )
+    stats = _coerce_table_statistics(
+        {
+            "total_bytes": int(total_bytes),
+            "num_rows": int(row_cnt),
+            "num_indices": len(cov),
+            "fragment_stats": {
+                "num_fragments": max(1, int(num_fragments)),
+                "num_small_fragments": 0,
+                "lengths": {
+                    "min": row_cnt,
+                    "max": row_cnt,
+                    "mean": float(row_cnt),
+                    "p25": row_cnt,
+                    "p50": row_cnt,
+                    "p75": row_cnt,
+                    "p99": row_cnt,
+                },
+            },
+        }
+    )
+    return PartitionStatus(
+        table_name=rec.table_name,
+        partition=b,
+        partitions=rec.partitions,
+        materialized=True,
+        version=ver,
+        stats=stats,
+        coverage=cov,
+    )
+
+
 def build_debug_snapshot(
     *,
     client: DorisClient,
@@ -504,17 +609,27 @@ def build_debug_snapshot(
     rec: DorisSchemaRecord,
     partition: Any = None,
 ) -> Tuple[Optional[int], Optional[dict]]:
-    if partition is not None:
+    if not rec.is_partitioned and partition is not None:
         return None, None
     ver = query_table_visible_version(client, rec.table_name)
-    rows = execute_count_rows(client=client, catalog=catalog, rec=rec)
+    rows = execute_count_rows(
+        client=client,
+        catalog=catalog,
+        rec=rec,
+        partition=partition if rec.is_partitioned else None,
+    )
     _, num_fragments = query_table_physical_stats(
         client=client,
         stream_loader=stream_loader,
         table_name=rec.table_name,
         row_cnt=rows,
     )
-    cov = execute_list_index_coverage(client=client, catalog=catalog, rec=rec)
+    if rec.is_partitioned and partition is None:
+        cov: List[IndexCoverage] = []
+    else:
+        cov = execute_list_index_coverage(
+            client=client, catalog=catalog, rec=rec, partition=partition
+        )
     state = {
         "rows": rows,
         "fragments": num_fragments,

@@ -7,7 +7,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import pyarrow as pa
 from dldb.doris.client import DorisClient, quote_ident
-from dldb.doris.schema import CATALOG_TABLE_NAME
+from dldb.doris.schema import CATALOG_TABLE_NAME, HIDDEN_BUCKET_COL
 from dldb.utils import schema_from_string, schema_to_string
 
 STRONG_META_HINT = (
@@ -31,6 +31,17 @@ class DorisSchemaRecord:
     @property
     def schema(self) -> pa.Schema:
         return schema_from_string(self.schema_str)
+
+    @property
+    def is_partitioned(self) -> bool:
+        return bool(self.partition_column)
+
+    @property
+    def has_dldb_bucket(self) -> bool:
+        return bool(
+            (self.partition_column and self.partition_type.upper() == "HASH")
+            or (HIDDEN_BUCKET_COL in self.physical_columns)
+        )
 
 
 class _CatalogTableUpdateShim:
@@ -161,8 +172,15 @@ class DorisCatalog:
         distribution_keys: Sequence[str],
         buckets: int,
         physical_columns: Sequence[str],
+        partition_column: str = "",
+        partition_type: str = "",
+        partitions: int = -1,
     ) -> DorisSchemaRecord:
         self._ensure_catalog_table()
+        norm_col = (partition_column or "").strip()
+        norm_type = (partition_type or "").strip().upper() if norm_col else ""
+        norm_parts = int(partitions) if (norm_col and norm_type == "HASH") else -1
+
         schema_str = schema_to_string(schema)
         uk_tuple = tuple(unique_keys)
         dist_tuple = tuple(distribution_keys)
@@ -177,9 +195,9 @@ class DorisCatalog:
             (
                 table_name,
                 schema_str,
-                "",
-                "",
-                -1,
+                norm_col,
+                norm_type,
+                norm_parts,
                 json.dumps(list(uk_tuple)),
                 json.dumps(list(dist_tuple)),
                 int(buckets),
@@ -194,6 +212,9 @@ class DorisCatalog:
             distribution_keys=dist_tuple,
             buckets=int(buckets),
             physical_columns=phys_tuple,
+            partition_column=norm_col,
+            partition_type=norm_type,
+            partitions=norm_parts,
         )
         with self._lock:
             if self._records is None:
@@ -217,6 +238,9 @@ class DorisCatalog:
             distribution_keys=rec.distribution_keys,
             buckets=rec.buckets,
             physical_columns=new_physical_columns,
+            partition_column=rec.partition_column,
+            partition_type=rec.partition_type,
+            partitions=rec.partitions,
         )
 
     def drop(self, table_name: str) -> None:

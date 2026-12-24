@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+from typing import Optional, Sequence
+
 import sqlglot
+from dldb.doris.client import quote_ident
+from dldb.doris.schema import HIDDEN_BUCKET_COL
 from sqlglot import exp
 
 
@@ -66,6 +70,52 @@ def transpile_predicate_to_doris(predicate: str) -> str:
     return transformed.sql(dialect="doris", identify=True)
 
 
-def build_doris_where_clause(query: str) -> str:
+def _sql_literal(val: object) -> str:
+    if isinstance(val, bool):
+        return "TRUE" if val else "FALSE"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        return repr(val)
+    s = str(val).replace("\\", "\\\\").replace("'", "''")
+    return f"'{s}'"
+
+
+def build_doris_where_clause(
+    query: str,
+    *,
+    hash_buckets: Optional[Sequence[int]] = None,
+    value_partition_col: Optional[str] = None,
+    value_partitions: Optional[Sequence[object]] = None,
+    partition_cond: Optional[str] = None,
+) -> str:
     base_sql = transpile_predicate_to_doris(query)
-    return f"({base_sql})"
+    clauses: list[str] = [f"({base_sql})"]
+
+    if hash_buckets is not None:
+        bucket_list = [int(b) for b in hash_buckets]
+        if not bucket_list:
+            clauses.append("1 = 0")
+        elif len(bucket_list) == 1:
+            clauses.append(f"{quote_ident(HIDDEN_BUCKET_COL)} = {bucket_list[0]}")
+        else:
+            joined = ", ".join(str(b) for b in bucket_list)
+            clauses.append(f"{quote_ident(HIDDEN_BUCKET_COL)} IN ({joined})")
+
+    if value_partition_col and value_partitions is not None:
+        vals = list(value_partitions)
+        if not vals:
+            clauses.append("1 = 0")
+        elif len(vals) == 1:
+            clauses.append(f"{quote_ident(value_partition_col)} = {_sql_literal(vals[0])}")
+        else:
+            joined = ", ".join(_sql_literal(v) for v in vals)
+            clauses.append(f"{quote_ident(value_partition_col)} IN ({joined})")
+
+    if partition_cond:
+        cond_sql = transpile_predicate_to_doris(partition_cond)
+        clauses.append(f"({cond_sql})")
+
+    if len(clauses) == 1:
+        return clauses[0]
+    return " AND ".join(clauses)
