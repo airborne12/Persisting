@@ -7,7 +7,6 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 import pandas as pd
 import pyarrow as pa
-
 from dldb.doris.catalog import DorisCatalog, DorisSchemaRecord
 from dldb.doris.client import DorisClient, quote_ident
 from dldb.doris.dialect import build_doris_where_clause
@@ -15,6 +14,7 @@ from dldb.doris.partitioning import (
     compute_hash_buckets_arrow,
     compute_hash_buckets_df,
     validate_explicit_partition,
+    validate_hash_partition_id,
 )
 from dldb.doris.schema import HIDDEN_BUCKET_COL, arrow_type_to_doris_sql
 from dldb.doris.stream_load import (
@@ -24,10 +24,70 @@ from dldb.doris.stream_load import (
     try_datas_to_arrow_ipc_bytes,
 )
 
+MAX_PARTIAL_SEMI_JOIN_SQL_BYTES = 8 * 1024 * 1024
 STRONG_READ_HINT = (
     "/*+ SET_VAR(cloud_partition_version_cache_ttl_ms=0, "
     "cloud_table_version_cache_ttl_ms=0, enable_strong_consistency_read=true) */ "
 )
+
+
+def ensure_partition_allowed(
+    rec: DorisSchemaRecord,
+    partition: Any,
+    api: str,
+    *,
+    error_cls: type[Exception] = AssertionError,
+) -> None:
+    if partition is None:
+        return
+    if not rec.is_partitioned:
+        raise ValueError(
+            f"Doris native table {rec.table_name!r} uses distribution_keys/buckets and does not accept "
+            f"logical partition={partition!r} in {api}()"
+        )
+    if rec.has_dldb_bucket:
+        validate_hash_partition_id(int(partition), rec.partitions, error_cls=error_cls)
+
+
+def _is_null_scalar(val: Any) -> bool:
+    if val is None or val is pd.NA:
+        return True
+    if isinstance(val, float) and math.isnan(val):
+        return True
+    if isinstance(val, np.floating) and math.isnan(float(val)):
+        return True
+    return False
+
+
+def _validate_required_non_null_keys(
+    datas: Union[pd.DataFrame, pa.Table],
+    rec: DorisSchemaRecord,
+    *,
+    api: str,
+) -> None:
+    col_names = set(datas.columns) if isinstance(datas, pd.DataFrame) else set(datas.column_names)
+    missing = [k for k in rec.unique_keys if k not in col_names]
+    if missing:
+        raise ValueError(
+            f"{api} datas missing required unique key columns {missing!r} for table {rec.table_name!r}"
+        )
+
+    for key_col in rec.unique_keys:
+        if isinstance(datas, pd.DataFrame):
+            if datas[key_col].isna().any():
+                raise ValueError(
+                    f"Unique key column {key_col!r} cannot contain null values in table {rec.table_name!r}"
+                )
+        else:
+            arr = datas.column(key_col)
+            if arr.null_count > 0:
+                raise ValueError(
+                    f"Unique key column {key_col!r} cannot contain null values in table {rec.table_name!r}"
+                )
+            if pa.types.is_floating(arr.type) and any(_is_null_scalar(v) for v in arr.to_pylist()):
+                raise ValueError(
+                    f"Unique key column {key_col!r} cannot contain NaN values in table {rec.table_name!r}"
+                )
 
 
 def _extract_columns_dict(
@@ -44,6 +104,20 @@ def _extract_columns_dict(
         col_map = {c: datas[c].to_pylist() for c in cols}
         return cols, col_map, n_rows
     raise TypeError(f"datas must be pandas.DataFrame or pyarrow.Table, got {type(datas)}")
+
+
+def _hash_routing_required_error(rec: DorisSchemaRecord) -> ValueError:
+    return ValueError(
+        f"HASH table {rec.table_name!r} requires column {rec.partition_column!r} or explicit partition"
+    )
+
+
+def _require_hash_buckets(rec: DorisSchemaRecord, buckets: Optional[List[int]]) -> List[int]:
+    if not rec.has_dldb_bucket:
+        return [] if buckets is None else buckets
+    if buckets is None:
+        raise _hash_routing_required_error(rec)
+    return buckets
 
 
 def _compute_and_check_buckets(
@@ -75,17 +149,26 @@ def _compute_and_check_buckets(
             series = compute_hash_buckets_df(datas, rec.partition_column, rec.partitions)
             if partition is not None:
                 validate_explicit_partition(
-                    series, expected_partition=int(partition), error_cls=error_cls
+                    series,
+                    expected_partition=int(partition),
+                    partitions=rec.partitions,
+                    error_cls=error_cls,
                 )
             return [int(x) for x in series.tolist()]
         arr = compute_hash_buckets_arrow(datas, rec.partition_column, rec.partitions)
         if partition is not None:
-            validate_explicit_partition(arr, expected_partition=int(partition), error_cls=error_cls)
+            validate_explicit_partition(
+                arr,
+                expected_partition=int(partition),
+                partitions=rec.partitions,
+                error_cls=error_cls,
+            )
         return [int(x) for x in arr.to_pylist()]
 
     if partition is not None:
+        p = validate_hash_partition_id(int(partition), rec.partitions, error_cls=error_cls)
         n_rows = len(datas) if isinstance(datas, pd.DataFrame) else datas.num_rows
-        return [int(partition)] * n_rows
+        return [p] * n_rows
     return None
 
 
@@ -108,6 +191,16 @@ def _sql_param_value(val: Any, pa_type: pa.DataType) -> Any:
     return val
 
 
+def _estimate_param_bytes(val: Any) -> int:
+    if val is None:
+        return 8
+    if isinstance(val, (bytes, bytearray)):
+        return len(val) + 16
+    if isinstance(val, str):
+        return len(val.encode("utf-8")) + 16
+    return 32
+
+
 def execute_add(
     *,
     client: DorisClient,
@@ -117,25 +210,24 @@ def execute_add(
     datas: Union[pd.DataFrame, pa.Table],
     partition: Any = None,
 ) -> None:
-    if partition is not None and not rec.partition_column:
-        raise AssertionError("Partitioning not supported for SimpleTable")
+    _ = (client, catalog)
+    ensure_partition_allowed(rec, partition, "add", error_cls=AssertionError)
 
     n_rows = len(datas) if isinstance(datas, pd.DataFrame) else datas.num_rows
     if n_rows == 0:
         return
 
+    _validate_required_non_null_keys(datas, rec, api="add")
     buckets = _compute_and_check_buckets(datas, rec, partition, error_cls=AssertionError)
+
     logical_names = list(rec.schema.names)
     in_cols = set(datas.columns) if isinstance(datas, pd.DataFrame) else set(datas.column_names)
     load_cols: List[str] = [c for c in logical_names if c in in_cols]
-    extra_bucket_col = None
+    extra_bucket_col: Optional[Tuple[str, Sequence[int]]] = None
     if rec.has_dldb_bucket:
-        if buckets is None:
-            raise ValueError(
-                f"HASH table {rec.table_name!r} requires column {rec.partition_column!r} or explicit partition"
-            )
+        checked_buckets = _require_hash_buckets(rec, buckets)
         load_cols.append(HIDDEN_BUCKET_COL)
-        extra_bucket_col = (HIDDEN_BUCKET_COL, buckets)
+        extra_bucket_col = (HIDDEN_BUCKET_COL, checked_buckets)
 
     is_partial = len(load_cols) < len(rec.physical_columns)
     arrow_payload: Optional[bytes] = None
@@ -167,8 +259,6 @@ def execute_add(
             partial_columns=is_partial,
             use_group_commit=not is_partial,
         )
-    if buckets:
-        catalog.mark_buckets_materialized(rec.table_name, buckets)
 
 
 def execute_add_from_table(
@@ -178,12 +268,18 @@ def execute_add_from_table(
     stream_loader: DorisStreamLoader,
     dest_rec: DorisSchemaRecord,
     source_rec: DorisSchemaRecord,
-    partition: int,
+    partition: Any,
 ) -> None:
-    if source_rec.partition_column:
+    _ = catalog
+    if source_rec.is_partitioned:
         raise ValueError("source table must be a Simple table")
     if not dest_rec.has_dldb_bucket:
         raise ValueError("destination table must be a HASH table")
+    if partition is None:
+        raise ValueError("partition is required for add_from_table")
+    target_bucket = validate_hash_partition_id(
+        int(partition), dest_rec.partitions, error_cls=ValueError
+    )
 
     stream_loader.flush_pending(source_rec.table_name)
     logical_cols_sql = ", ".join(quote_ident(c) for c in source_rec.schema.names)
@@ -193,37 +289,38 @@ def execute_add_from_table(
         if arrow_tbl.num_rows == 0:
             return
         buckets = _compute_and_check_buckets(
-            arrow_tbl, dest_rec, partition, error_cls=ValueError
+            arrow_tbl, dest_rec, target_bucket, error_cls=ValueError
         )
-        _, col_map, _ = _extract_columns_dict(arrow_tbl)
+        _, col_map, n_rows = _extract_columns_dict(arrow_tbl)
     else:
         rows = client.query_dicts(sql)
         if not rows:
             return
         df = pd.DataFrame(rows)
-        buckets = _compute_and_check_buckets(df, dest_rec, partition, error_cls=ValueError)
-        _, col_map, _ = _extract_columns_dict(df)
+        buckets = _compute_and_check_buckets(df, dest_rec, target_bucket, error_cls=ValueError)
+        _, col_map, n_rows = _extract_columns_dict(df)
 
     load_cols = [c for c in dest_rec.schema.names if c in col_map]
-    col_map[HIDDEN_BUCKET_COL] = buckets or [int(partition)] * len(col_map[load_cols[0]])
+    col_map[HIDDEN_BUCKET_COL] = buckets if buckets is not None else [target_bucket] * n_rows
     load_cols.append(HIDDEN_BUCKET_COL)
     payload = columns_dict_to_jsonl_bytes(col_map, load_cols)
     stream_loader.load_json_bytes(
         table_name=dest_rec.table_name,
         payload=payload,
         columns=load_cols,
-        partial_columns=False,
+        partial_columns=len(load_cols) < len(dest_rec.physical_columns),
         use_group_commit=True,
     )
-    catalog.mark_buckets_materialized(dest_rec.table_name, [int(partition)])
 
 
 def _validate_upsert_keys(
-    columns: Sequence[str], rec: DorisSchemaRecord, datas_cols: Sequence[str]
+    columns: Sequence[str], rec: DorisSchemaRecord, datas: Union[pd.DataFrame, pa.Table]
 ) -> None:
     col_set = set(columns)
     uk_set = set(rec.unique_keys)
-    datas_col_set = set(datas_cols)
+    datas_col_set = (
+        set(datas.columns) if isinstance(datas, pd.DataFrame) else set(datas.column_names)
+    )
     if col_set != uk_set:
         if not (
             rec.partition_column
@@ -233,42 +330,58 @@ def _validate_upsert_keys(
             raise ValueError(
                 f"upsert match columns {list(columns)!r} must match table unique keys {list(rec.unique_keys)!r}"
             )
-    missing_uk = [k for k in rec.unique_keys if k not in datas_col_set]
-    if missing_uk:
-        raise ValueError(
-            f"upsert datas missing required unique key columns {missing_uk!r} for table {rec.table_name!r}"
-        )
+    _validate_required_non_null_keys(datas, rec, api="upsert")
 
 
-def _upsert_partial_semi_join(
+def _upsert_partial_semi_join_chunk(
     *,
     client: DorisClient,
     rec: DorisSchemaRecord,
     col_map: Dict[str, List[Any]],
     update_cols: Sequence[str],
-    n_rows: int,
-    partition: Any,
+    row_indices: Sequence[int],
+    partition: Any = None,
+    buckets: Optional[Sequence[int]] = None,
 ) -> None:
+    if not row_indices:
+        return
+
     schema = rec.schema
     key_set = set(rec.unique_keys)
+    write_cols = list(update_cols)
+    include_bucket = bool(
+        rec.has_dldb_bucket
+        and buckets is not None
+        and rec.partition_column in write_cols
+    )
+    if include_bucket and HIDDEN_BUCKET_COL not in write_cols:
+        write_cols.append(HIDDEN_BUCKET_COL)
+
+    col_specs: List[Tuple[str, Optional[pa.DataType], str]] = []
+    for col in write_cols:
+        if col == HIDDEN_BUCKET_COL:
+            col_specs.append((col, None, "SMALLINT"))
+        else:
+            f = schema.field(col)
+            col_specs.append((col, f.type, arrow_type_to_doris_sql(f.type, is_key=(col in key_set))))
 
     union_branches: List[str] = []
     params: List[Any] = []
-    for row_idx in range(n_rows):
+    for row_idx in row_indices:
         select_exprs: List[str] = []
-        for col in update_cols:
-            field = schema.field(col)
-            doris_type = arrow_type_to_doris_sql(field.type, is_key=(col in key_set))
-            if row_idx == 0:
-                select_exprs.append(f"CAST(%s AS {doris_type}) AS {quote_ident(col)}")
+        for col, pa_type, doris_type in col_specs:
+            select_exprs.append(f"CAST(%s AS {doris_type}) AS {quote_ident(col)}")
+            if col == HIDDEN_BUCKET_COL:
+                assert buckets is not None
+                params.append(int(buckets[row_idx]))
             else:
-                select_exprs.append(f"%s AS {quote_ident(col)}")
-            params.append(_sql_param_value(col_map[col][row_idx], field.type))
+                assert pa_type is not None
+                params.append(_sql_param_value(col_map[col][row_idx], pa_type))
         union_branches.append("SELECT " + ", ".join(select_exprs))
 
     subquery_sql = "\nUNION ALL\n".join(union_branches)
-    target_cols_sql = ", ".join(quote_ident(c) for c in update_cols)
-    proj_cols_sql = ", ".join(f"s.{quote_ident(c)}" for c in update_cols)
+    target_cols_sql = ", ".join(quote_ident(c) for c in write_cols)
+    proj_cols_sql = ", ".join(f"s.{quote_ident(c)}" for c in write_cols)
     join_conds = [f"s.{quote_ident(k)} <=> t.{quote_ident(k)}" for k in rec.unique_keys]
     if partition is not None and rec.has_dldb_bucket:
         join_conds.append(f"t.{quote_ident(HIDDEN_BUCKET_COL)} = %s")
@@ -294,72 +407,6 @@ def _upsert_partial_semi_join(
                 cur.execute("SET enable_unique_key_partial_update = false")
 
 
-def _probe_existing_key_tuples(
-    *,
-    client: DorisClient,
-    rec: DorisSchemaRecord,
-    col_map: Dict[str, List[Any]],
-    n_rows: int,
-    partition: Any,
-    chunk_size: int = 800,
-) -> set[tuple]:
-    uk = rec.unique_keys
-    schema = rec.schema
-    uk_types = [schema.field(k).type for k in uk]
-
-    candidate_tuples: List[tuple] = []
-    for idx in range(n_rows):
-        candidate_tuples.append(
-            tuple(_sql_param_value(col_map[k][idx], uk_types[k_i]) for k_i, k in enumerate(uk))
-        )
-    unique_candidates = list(dict.fromkeys(candidate_tuples))
-    if not unique_candidates:
-        return set()
-
-    found: set[tuple] = set()
-    uk_select_sql = ", ".join(quote_ident(k) for k in uk)
-
-    for start in range(0, len(unique_candidates), chunk_size):
-        batch = unique_candidates[start : start + chunk_size]
-        params: List[Any] = []
-        where_parts: List[str] = []
-
-        if len(uk) == 1:
-            placeholders = ", ".join(["%s"] * len(batch))
-            where_parts.append(f"{quote_ident(uk[0])} IN ({placeholders})")
-            params.extend(t[0] for t in batch)
-        else:
-            # First-key IN list hits Doris prefix index directly, combined with exact tuple match
-            first_vals = list({t[0] for t in batch if t[0] is not None})
-            if first_vals:
-                p_first = ", ".join(["%s"] * len(first_vals))
-                where_parts.append(f"{quote_ident(uk[0])} IN ({p_first})")
-                params.extend(first_vals)
-            row_eqs: List[str] = []
-            for tup in batch:
-                conj = [f"{quote_ident(uk[i])} <=> %s" for i in range(len(uk))]
-                row_eqs.append("(" + " AND ".join(conj) + ")")
-                params.extend(tup)
-            where_parts.append("(" + " OR ".join(row_eqs) + ")")
-
-        if partition is not None and rec.has_dldb_bucket:
-            where_parts.append(f"{quote_ident(HIDDEN_BUCKET_COL)} = %s")
-            params.append(int(partition))
-        elif partition is not None and rec.partition_column:
-            where_parts.append(f"{quote_ident(rec.partition_column)} = %s")
-            params.append(partition)
-
-        probe_sql = (
-            f"SELECT {STRONG_READ_HINT}{uk_select_sql} "
-            f"FROM {quote_ident(rec.table_name)} "
-            f"WHERE {' AND '.join(where_parts)}"
-        )
-        rows, _ = client.query_tuples(probe_sql, params)
-        found.update(rows)
-
-    return found
-
-
 def execute_upsert(
     *,
     client: DorisClient,
@@ -371,12 +418,14 @@ def execute_upsert(
     partition: Any = None,
     insert_missing: bool = True,
 ) -> None:
+    _ = catalog
+    ensure_partition_allowed(rec, partition, "upsert", error_cls=AssertionError)
+
     n_rows = len(datas) if isinstance(datas, pd.DataFrame) else datas.num_rows
     if n_rows == 0:
         return
 
-    datas_cols = list(datas.columns) if isinstance(datas, pd.DataFrame) else list(datas.column_names)
-    _validate_upsert_keys(columns, rec, datas_cols)
+    _validate_upsert_keys(columns, rec, datas)
 
     if insert_missing and isinstance(datas, pd.DataFrame):
         uk_list = list(rec.unique_keys)
@@ -388,11 +437,12 @@ def execute_upsert(
         provided_logical_cols = [c for c in logical_names if c in in_cols]
         is_full_logical = len(provided_logical_cols) == len(logical_names)
         load_cols = list(provided_logical_cols)
-        extra_bucket_col = None
-        if rec.has_dldb_bucket and buckets is not None:
+        extra_bucket_col: Optional[Tuple[str, Sequence[int]]] = None
+        if rec.has_dldb_bucket:
+            checked_buckets = _require_hash_buckets(rec, buckets)
             load_cols.append(HIDDEN_BUCKET_COL)
-            extra_bucket_col = (HIDDEN_BUCKET_COL, buckets)
-        is_partial = (not is_full_logical) or (rec.has_dldb_bucket and buckets is None)
+            extra_bucket_col = (HIDDEN_BUCKET_COL, checked_buckets)
+        is_partial = not is_full_logical
         arrow_payload = None
         if not is_partial and stream_loader.config.stream_load_format == "arrow":
             arrow_payload = try_datas_to_arrow_ipc_bytes(
@@ -416,37 +466,43 @@ def execute_upsert(
                 partial_columns=is_partial,
                 use_group_commit=not is_partial,
             )
-        if buckets:
-            catalog.mark_buckets_materialized(rec.table_name, buckets)
         return
 
-    datas_cols, col_map, n_rows = _extract_columns_dict(datas)
     buckets = _compute_and_check_buckets(datas, rec, partition, error_cls=AssertionError)
-
+    _, col_map, n_rows = _extract_columns_dict(datas)
     logical_names = list(rec.schema.names)
     provided_logical_cols = [c for c in logical_names if c in col_map]
     is_full_logical = len(provided_logical_cols) == len(logical_names)
+    touches_partition_col = bool(
+        rec.has_dldb_bucket and rec.partition_column in provided_logical_cols
+    )
+    if (insert_missing and rec.has_dldb_bucket) or touches_partition_col:
+        buckets = _require_hash_buckets(rec, buckets)
 
-    # Deduplicate duplicate keys inside the same batch keeping the last row (matching Lance upsert)
+    # Deduplicate duplicate keys inside the batch keeping the last row.
     uk = rec.unique_keys
     uk_types = [rec.schema.field(k).type for k in uk]
     last_idx_by_key: Dict[tuple, int] = {}
     for idx in range(n_rows):
         kt = tuple(_sql_param_value(col_map[k][idx], uk_types[i]) for i, k in enumerate(uk))
         last_idx_by_key[kt] = idx
-    if len(last_idx_by_key) < n_rows:
-        keep_indices = sorted(last_idx_by_key.values())
-        col_map = {c: [vals[i] for i in keep_indices] for c, vals in col_map.items()}
-        if buckets is not None:
-            buckets = [buckets[i] for i in keep_indices]
-        n_rows = len(keep_indices)
+    keep_indices = (
+        sorted(last_idx_by_key.values())
+        if len(last_idx_by_key) < n_rows
+        else list(range(n_rows))
+    )
 
     if insert_missing:
+        if len(keep_indices) < n_rows:
+            col_map = {c: [vals[i] for i in keep_indices] for c, vals in col_map.items()}
+            if buckets is not None:
+                buckets = [buckets[i] for i in keep_indices]
         load_cols = list(provided_logical_cols)
-        if rec.has_dldb_bucket and buckets is not None:
-            col_map[HIDDEN_BUCKET_COL] = buckets
+        if rec.has_dldb_bucket:
+            assert buckets is not None
+            col_map[HIDDEN_BUCKET_COL] = list(buckets)
             load_cols.append(HIDDEN_BUCKET_COL)
-        is_partial = (not is_full_logical) or (rec.has_dldb_bucket and buckets is None)
+        is_partial = not is_full_logical
         payload = columns_dict_to_jsonl_bytes(col_map, load_cols)
         stream_loader.load_json_bytes(
             table_name=rec.table_name,
@@ -455,55 +511,46 @@ def execute_upsert(
             partial_columns=is_partial,
             use_group_commit=not is_partial,
         )
-        if buckets:
-            catalog.mark_buckets_materialized(rec.table_name, buckets)
         return
 
+    # Matched-only upsert (insert_missing=False): always execute server-side LEFT SEMI JOIN in bounded chunks.
     stream_loader.flush_pending(rec.table_name)
-    # insert_missing=False: fast skip when explicit HASH bucket is not even materialized
-    if partition is not None and rec.has_dldb_bucket:
-        if not catalog.is_bucket_materialized(rec.table_name, int(partition)):
-            return
+    max_chunk_rows = max(1, int(client.config.partial_semi_join_max_rows))
+    chunk_indices: List[int] = []
+    chunk_bytes = 0
 
-    if n_rows <= client.config.partial_semi_join_max_rows:
-        _upsert_partial_semi_join(
+    for row_idx in keep_indices:
+        row_est_bytes = sum(
+            _estimate_param_bytes(col_map[col][row_idx]) + 48 for col in provided_logical_cols
+        )
+        if chunk_indices and (
+            len(chunk_indices) >= max_chunk_rows
+            or (chunk_bytes + row_est_bytes) > MAX_PARTIAL_SEMI_JOIN_SQL_BYTES
+        ):
+            _upsert_partial_semi_join_chunk(
+                client=client,
+                rec=rec,
+                col_map=col_map,
+                update_cols=provided_logical_cols,
+                row_indices=chunk_indices,
+                partition=partition,
+                buckets=buckets,
+            )
+            chunk_indices = []
+            chunk_bytes = 0
+        chunk_indices.append(row_idx)
+        chunk_bytes += row_est_bytes
+
+    if chunk_indices:
+        _upsert_partial_semi_join_chunk(
             client=client,
             rec=rec,
             col_map=col_map,
             update_cols=provided_logical_cols,
-            n_rows=n_rows,
+            row_indices=chunk_indices,
             partition=partition,
+            buckets=buckets,
         )
-        return
-
-    existing_keys = _probe_existing_key_tuples(
-        client=client,
-        rec=rec,
-        col_map=col_map,
-        n_rows=n_rows,
-        partition=partition,
-    )
-    if not existing_keys:
-        return
-
-    matched_indices = [
-        idx
-        for idx in range(n_rows)
-        if tuple(_sql_param_value(col_map[k][idx], uk_types[i]) for i, k in enumerate(uk))
-        in existing_keys
-    ]
-    if not matched_indices:
-        return
-
-    filtered_map = {c: [col_map[c][i] for i in matched_indices] for c in provided_logical_cols}
-    payload = columns_dict_to_jsonl_bytes(filtered_map, provided_logical_cols)
-    stream_loader.load_json_bytes(
-        table_name=rec.table_name,
-        payload=payload,
-        columns=provided_logical_cols,
-        partial_columns=True,
-        use_group_commit=False,
-    )
 
 
 def execute_update(
@@ -514,6 +561,8 @@ def execute_update(
     values: Dict[str, Any],
     partition: Any = None,
 ) -> None:
+    ensure_partition_allowed(rec, partition, "update", error_cls=ValueError)
+
     schema = rec.schema
     set_clauses: List[str] = []
     params: List[Any] = []
@@ -522,6 +571,11 @@ def execute_update(
             raise ValueError(f"Column {col!r} does not exist in table {rec.table_name!r}")
         if col in rec.unique_keys:
             raise ValueError(f"Cannot UPDATE primary key column {col!r} in Doris UNIQUE KEY table")
+        if rec.has_dldb_bucket and col == rec.partition_column:
+            raise ValueError(
+                f"Cannot UPDATE HASH partition column {col!r} in table {rec.table_name!r}; "
+                "use upsert() with partition column to recompute __dldb_bucket"
+            )
         field = schema.field(col)
         set_clauses.append(f"{quote_ident(col)} = %s")
         params.append(_sql_param_value(raw_val, field.type))
@@ -529,8 +583,16 @@ def execute_update(
     where_sql = build_doris_where_clause(
         where,
         hash_buckets=[int(partition)] if (partition is not None and rec.has_dldb_bucket) else None,
-        value_partition_col=rec.partition_column if (partition is not None and not rec.has_dldb_bucket and rec.partition_column) else None,
-        value_partitions=[partition] if (partition is not None and not rec.has_dldb_bucket and rec.partition_column) else None,
+        value_partition_col=(
+            rec.partition_column
+            if (partition is not None and not rec.has_dldb_bucket and rec.partition_column)
+            else None
+        ),
+        value_partitions=(
+            [partition]
+            if (partition is not None and not rec.has_dldb_bucket and rec.partition_column)
+            else None
+        ),
     )
     sql = f"UPDATE {quote_ident(rec.table_name)} SET {', '.join(set_clauses)} WHERE {where_sql}"
     client.execute(sql, params)
@@ -543,11 +605,21 @@ def execute_delete(
     where: str,
     partition: Any = None,
 ) -> None:
+    ensure_partition_allowed(rec, partition, "delete", error_cls=ValueError)
+
     where_sql = build_doris_where_clause(
         where,
         hash_buckets=[int(partition)] if (partition is not None and rec.has_dldb_bucket) else None,
-        value_partition_col=rec.partition_column if (partition is not None and not rec.has_dldb_bucket and rec.partition_column) else None,
-        value_partitions=[partition] if (partition is not None and not rec.has_dldb_bucket and rec.partition_column) else None,
+        value_partition_col=(
+            rec.partition_column
+            if (partition is not None and not rec.has_dldb_bucket and rec.partition_column)
+            else None
+        ),
+        value_partitions=(
+            [partition]
+            if (partition is not None and not rec.has_dldb_bucket and rec.partition_column)
+            else None
+        ),
     )
     sql = f"DELETE FROM {quote_ident(rec.table_name)} WHERE {where_sql}"
     client.execute(sql)

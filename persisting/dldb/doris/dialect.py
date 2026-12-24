@@ -3,10 +3,9 @@ from __future__ import annotations
 from typing import Optional, Sequence
 
 import sqlglot
-from sqlglot import exp
-
 from dldb.doris.client import quote_ident
 from dldb.doris.schema import HIDDEN_BUCKET_COL
+from sqlglot import exp
 
 
 def _extract_array_elements(arr_expr: exp.Expression) -> list[exp.Expression]:

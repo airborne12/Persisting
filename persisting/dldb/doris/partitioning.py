@@ -5,7 +5,6 @@ from typing import Iterable, Sequence
 import numpy as np
 import pandas as pd
 import pyarrow as pa
-
 from dldb.utils import stable_hash
 
 
@@ -13,16 +12,16 @@ def _compute_buckets_from_values(values: Iterable[object], partitions: int) -> n
     if partitions <= 0:
         raise ValueError(f"partitions must be > 0, got {partitions}")
     cache: dict[object, int] = {}
-    out = np.empty(0, dtype=np.int16)
     vals_list = list(values)
     n = len(vals_list)
     if n == 0:
-        return out
+        return np.empty(0, dtype=np.int16)
     res = np.empty(n, dtype=np.int16)
     for idx, val in enumerate(vals_list):
-        if val is None or (isinstance(val, float) and np.isnan(val)):
+        if val is None or val is pd.NA or (isinstance(val, float) and np.isnan(val)):
             raise TypeError("HASH partition column value cannot be null/NaN")
-        # Convert numpy integer/str scalars cleanly
+        if isinstance(val, np.floating) and np.isnan(float(val)):
+            raise TypeError("HASH partition column value cannot be null/NaN")
         if isinstance(val, np.integer):
             py_val: object = int(val)
         elif isinstance(val, np.str_):
@@ -53,13 +52,37 @@ def compute_hash_buckets_arrow(
     return pa.array(arr, type=pa.int16())
 
 
+def validate_hash_partition_id(
+    partition: int,
+    partitions: int,
+    *,
+    error_cls: type[Exception] = AssertionError,
+) -> int:
+    """Require explicit HASH partition ids to fall within `[0, partitions)`."""
+    if partitions <= 0:
+        raise ValueError(f"partitions must be > 0, got {partitions}")
+    if isinstance(partition, bool):
+        raise TypeError(f"HASH partition must be an integer, got {partition!r}")
+    expected = int(partition)
+    n = int(partitions)
+    if expected < 0 or expected >= n:
+        msg = f"HASH partition {expected} out of range [0, {n})"
+        if error_cls is ValueError:
+            raise ValueError(msg)
+        raise error_cls(msg)
+    return expected
+
+
 def validate_explicit_partition(
     computed_buckets: Sequence[int] | pd.Series | pa.Array,
     *,
     expected_partition: int,
+    partitions: int | None = None,
     error_cls: type[Exception] = AssertionError,
 ) -> None:
     expected = int(expected_partition)
+    if partitions is not None:
+        validate_hash_partition_id(expected, partitions, error_cls=error_cls)
     if isinstance(computed_buckets, pa.Array):
         vals = set(computed_buckets.to_pylist())
     elif isinstance(computed_buckets, pd.Series):

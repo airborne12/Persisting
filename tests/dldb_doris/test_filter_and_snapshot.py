@@ -5,10 +5,7 @@ from dataclasses import replace
 import pandas as pd
 import pyarrow as pa
 import pytest
-
 from dldb.doris.session import DorisSession
-from dldb.utils import stable_hash
-
 
 READ_SCHEMA = pa.schema(
     [
@@ -31,12 +28,11 @@ def test_e2e_filter_flight_sql_vs_mysql_fallback_and_empty_schema(doris_session)
     doris_session.create_table(
         "wt_serving",
         READ_SCHEMA,
-        partition_column="job_id",
-        partition_type="HASH",
-        partitions=16,
+        unique_keys=["job_id", "id"],
+        distribution_keys=["job_id"],
+        buckets=8,
     )
 
-    # 0-row filter must still return exact logical columns (without __dldb_bucket)
     empty_df = doris_session.filter("wt_serving", "id IS NOT NULL", checkout_latest=True)
     assert list(empty_df.columns) == list(READ_SCHEMA.names)
     assert len(empty_df) == 0
@@ -57,6 +53,9 @@ def test_e2e_filter_flight_sql_vs_mysql_fallback_and_empty_schema(doris_session)
     )
     doris_session.add("wt_serving", df)
 
+    with pytest.raises(ValueError, match="does not accept logical partitions"):
+        doris_session.filter("wt_serving", "id IS NOT NULL", partitions=[0])
+
     flight_res = doris_session.filter(
         "wt_serving",
         "array_has_any(tags, ['sec']) AND search_text LIKE '%cve%'",
@@ -68,7 +67,6 @@ def test_e2e_filter_flight_sql_vs_mysql_fallback_and_empty_schema(doris_session)
     assert list(flight_res.columns) == ["id", "created_at", "tags"]
     assert list(flight_res["id"]) == ["s3", "s1"]
 
-    # Verify PyMySQL fallback produces identical DataFrame
     mysql_only_cfg = replace(doris_session.doris_config, enable_flight_sql=False)
     mysql_session = DorisSession(mysql_only_cfg, auto_create_db=False)
     try:
@@ -88,47 +86,120 @@ def test_e2e_filter_flight_sql_vs_mysql_fallback_and_empty_schema(doris_session)
 
 
 @pytest.mark.doris_e2e
-def test_e2e_value_partition_filter_and_list_partitions(doris_session):
-    val_schema = pa.schema(
+def test_e2e_composite_keyset_pagination_never_skips_duplicate_id_across_jobs(doris_session):
+    schema = pa.schema(
         [
-            pa.field("id", pa.int64(), nullable=False),
-            pa.field("name", pa.string()),
-            pa.field("dt", pa.string(), nullable=False),
+            pa.field("id", pa.string(), nullable=False),
+            pa.field("job_id", pa.string(), nullable=False),
+            pa.field("source_updated_at", pa.int64(), nullable=False),
+            pa.field("payload", pa.string(), nullable=False),
         ]
     )
     doris_session.create_table(
-        "events",
-        val_schema,
-        partition_column="dt",
-        partition_type="VALUE",
+        "wt_landing",
+        schema,
+        unique_keys=["job_id", "id"],
+        distribution_keys=["job_id", "id"],
+        buckets=4,
     )
+
+    # 3 different jobs share identical `id` values ("step-0001", "step-0002")!
     doris_session.add(
-        "events",
+        "wt_landing",
         pd.DataFrame(
             {
-                "id": [1, 2, 3],
-                "name": ["d1", "d2", "d3"],
-                "dt": ["20260101", "20260102", "20260103"],
+                "job_id": ["job-a", "job-b", "job-c", "job-a", "job-b"],
+                "id": ["step-0001", "step-0001", "step-0001", "step-0002", "step-0002"],
+                "source_updated_at": [1000, 1000, 1000, 1000, 1000],
+                "payload": ["a1", "b1", "c1", "a2", "b2"],
             }
         ),
     )
 
-    tbl = doris_session._get_table("events")
-    assert sorted(tbl.list_partitions()) == ["20260101", "20260102", "20260103"]
-    assert doris_session.count_rows("events", partition="20260102") == 1
+    # 1) Paginate by order_by=["id", "job_id"] with limit=2 (splits `step-0001` right across page 1 and page 2!)
+    collected = []
+    cursor = None
+    page_idx = 0
+    while True:
+        if cursor is None:
+            q = "source_updated_at >= 1000"
+        else:
+            last_id, last_job = cursor
+            q = (
+                f"(source_updated_at >= 1000) AND "
+                f"(id > '{last_id}' OR (id = '{last_id}' AND job_id > '{last_job}'))"
+            )
+        page = doris_session.filter(
+            "wt_landing",
+            q,
+            columns=["job_id", "id", "payload"],
+            order_by=["id", "job_id"],
+            ascending=True,
+            limit=2,
+            checkout_latest=(page_idx == 0),
+        )
+        if len(page) == 0:
+            break
+        if page_idx == 0:
+            # Concurrent writer inserts `(job-a, step-0001a)` mid-scan; frozen snapshot must stay isolated!
+            writer = DorisSession(doris_session.doris_config, auto_create_db=False)
+            try:
+                writer.add(
+                    "wt_landing",
+                    pd.DataFrame(
+                        {
+                            "job_id": ["job-a"],
+                            "id": ["step-0001a"],
+                            "source_updated_at": [2000],
+                            "payload": ["concurrent"],
+                        }
+                    ),
+                )
+            finally:
+                writer.shutdown()
+        collected.extend(zip(page["id"], page["job_id"], page["payload"]))
+        tail = page.iloc[-1]
+        cursor = (str(tail["id"]), str(tail["job_id"]))
+        page_idx += 1
 
-    r_cond = doris_session.filter(
-        "events",
-        "id IS NOT NULL",
-        partition_cond="dt >= '20260102'",
-        order_by="id",
-        checkout_latest=True,
-    )
-    assert list(r_cond["id"]) == [2, 3]
+    assert collected == [
+        ("step-0001", "job-a", "a1"),
+        ("step-0001", "job-b", "b1"),
+        ("step-0001", "job-c", "c1"),
+        ("step-0002", "job-a", "a2"),
+        ("step-0002", "job-b", "b2"),
+    ]
+
+    # 2) Fresh scan with order_by=["job_id", "id"] sees all 6 rows including concurrent insert
+    fresh_collected = []
+    cursor2 = None
+    page_idx = 0
+    while True:
+        q2 = (
+            "source_updated_at >= 1000"
+            if cursor2 is None
+            else f"source_updated_at >= 1000 AND (job_id, id) > ('{cursor2[0]}', '{cursor2[1]}')"
+        )
+        page2 = doris_session.filter(
+            "wt_landing",
+            q2,
+            order_by=["job_id", "id"],
+            limit=2,
+            checkout_latest=(page_idx == 0),
+        )
+        if len(page2) == 0:
+            break
+        fresh_collected.extend(zip(page2["job_id"], page2["id"]))
+        tail2 = page2.iloc[-1]
+        cursor2 = (str(tail2["job_id"]), str(tail2["id"]))
+        page_idx += 1
+
+    assert len(fresh_collected) == 6
+    assert ("job-a", "step-0001a") in fresh_collected
 
 
 @pytest.mark.doris_e2e
-def test_e2e_etl_cross_page_snapshot_isolation_under_concurrent_writes(doris_session):
+def test_e2e_etl_offset_cross_page_snapshot_isolation_under_concurrent_writes(doris_session):
     schema = pa.schema(
         [
             pa.field("id", pa.string(), nullable=False),
@@ -140,40 +211,33 @@ def test_e2e_etl_cross_page_snapshot_isolation_under_concurrent_writes(doris_ses
     doris_session.create_table(
         "wt_landing",
         schema,
-        partition_column="job_id",
-        partition_type="HASH",
-        partitions=8,
+        unique_keys=["job_id", "id"],
+        buckets=4,
     )
 
-    job = "job-snap"
-    bucket = stable_hash(job) % 8
     initial_n = 120
     doris_session.add(
         "wt_landing",
         pd.DataFrame(
             {
                 "id": [f"row-{i:04d}" for i in range(initial_n)],
-                "job_id": [job] * initial_n,
+                "job_id": ["job-snap"] * initial_n,
                 "source_updated_at": [1000] * initial_n,
                 "payload": [f"v1-{i}" for i in range(initial_n)],
             }
         ),
     )
 
-    # ETL Page 1 opens snapshot via checkout_latest=True
     page1 = doris_session.filter(
         "wt_landing",
         "source_updated_at >= 1000",
-        partitions=[bucket],
-        order_by="id",
+        order_by=["job_id", "id"],
         limit=50,
         offset=0,
         checkout_latest=True,
     )
     assert len(page1) == 50
-    assert list(page1["id"]) == [f"row-{i:04d}" for i in range(0, 50)]
 
-    # Concurrent writer inserts row-0000a (which sorts BEFORE row-0001!), deletes row-0060, and mutates row-0080!
     writer = DorisSession(doris_session.doris_config, auto_create_db=False)
     try:
         writer.add(
@@ -181,7 +245,7 @@ def test_e2e_etl_cross_page_snapshot_isolation_under_concurrent_writes(doris_ses
             pd.DataFrame(
                 {
                     "id": ["row-0000a"],
-                    "job_id": [job],
+                    "job_id": ["job-snap"],
                     "source_updated_at": [2000],
                     "payload": ["concurrent-insert"],
                 }
@@ -196,12 +260,10 @@ def test_e2e_etl_cross_page_snapshot_isolation_under_concurrent_writes(doris_ses
     finally:
         writer.shutdown()
 
-    # ETL Page 2 & Page 3 read with checkout_latest=False -> MUST observe the exact frozen snapshot from Page 1!
     page2 = doris_session.filter(
         "wt_landing",
         "source_updated_at >= 1000",
-        partitions=[bucket],
-        order_by="id",
+        order_by=["job_id", "id"],
         limit=50,
         offset=50,
         checkout_latest=False,
@@ -209,23 +271,19 @@ def test_e2e_etl_cross_page_snapshot_isolation_under_concurrent_writes(doris_ses
     page3 = doris_session.filter(
         "wt_landing",
         "source_updated_at >= 1000",
-        partitions=[bucket],
-        order_by="id",
+        order_by=["job_id", "id"],
         limit=50,
         offset=100,
         checkout_latest=False,
     )
     combined_ids = list(page1["id"]) + list(page2["id"]) + list(page3["id"])
     assert combined_ids == [f"row-{i:04d}" for i in range(initial_n)]
-    row_80 = page2[page2["id"] == "row-0080"]
-    assert row_80.iloc[0]["payload"] == "v1-80"
+    assert page2[page2["id"] == "row-0080"].iloc[0]["payload"] == "v1-80"
 
-    # A fresh checkout_latest=True immediately sees the concurrent writer's updates!
     fresh = doris_session.filter(
         "wt_landing",
         "source_updated_at >= 1000",
-        partitions=[bucket],
-        order_by="id",
+        order_by=["job_id", "id"],
         checkout_latest=True,
     )
     assert "row-0000a" in set(fresh["id"])

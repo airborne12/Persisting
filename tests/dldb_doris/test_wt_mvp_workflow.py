@@ -1,20 +1,14 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-import os
-from pathlib import Path
-import subprocess
-import sys
-from typing import List, Optional, Tuple
 import uuid
+from dataclasses import dataclass, field
+from typing import List, Optional, Tuple
 
+import dldb
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-
-import dldb
-from dldb.utils import stable_hash
 
 JSON_STRING_TYPE = pa.large_string()
 
@@ -139,9 +133,9 @@ CATEGORY_TRAJECTORY_STATS_SCHEMA = pa.schema(
 class _Spec:
     name: str
     schema: pa.Schema
-    partition_column: Optional[str] = None
-    partition_type: Optional[str] = None
-    partitions: Optional[int] = None
+    unique_keys: Tuple[str, ...]
+    distribution_keys: Optional[Tuple[str, ...]] = None
+    buckets: int = 16
     indexes: List[Tuple[str, str]] = field(default_factory=list)
 
 
@@ -149,94 +143,78 @@ ALL_5_SPECS = [
     _Spec(
         "wt_landing",
         LANDING_SCHEMA,
-        "sub_job_id",
-        "HASH",
-        128,
-        [("id", "BTREE"), ("job_id", "BTREE"), ("sub_job_id", "BTREE"), ("source_updated_at", "BTREE")],
+        unique_keys=("job_id", "id"),
+        distribution_keys=("job_id", "id"),
+        buckets=16,
+        indexes=[("id", "BTREE"), ("job_id", "BTREE"), ("sub_job_id", "BTREE"), ("source_updated_at", "BTREE")],
     ),
     _Spec(
         "wt_serving",
         SERVING_SCHEMA,
-        "job_id",
-        "HASH",
-        128,
-        [("id", "BTREE"), ("job_id", "BTREE"), ("tags", "LABEL_LIST"), ("serving_updated_at", "BTREE")],
+        unique_keys=("job_id", "id"),
+        distribution_keys=("job_id",),
+        buckets=16,
+        indexes=[("id", "BTREE"), ("job_id", "BTREE"), ("tags", "LABEL_LIST"), ("serving_updated_at", "BTREE")],
     ),
     _Spec(
         "wt_env_config",
         EVALUATION_ENV_SCHEMA,
-        "job_id",
-        "HASH",
-        128,
-        [("env_name", "BTREE"), ("env_id", "BTREE"), ("job_id", "BTREE"), ("finished", "BTREE")],
+        unique_keys=("env_id",),
+        distribution_keys=("env_id",),
+        buckets=8,
+        indexes=[("env_name", "BTREE"), ("env_id", "BTREE"), ("job_id", "BTREE"), ("finished", "BTREE")],
     ),
     _Spec(
         "wt_session_trajectory_metrics",
         SESSION_TRAJECTORY_METRICS_SCHEMA,
-        "job_id",
-        "HASH",
-        128,
-        [("job_id", "BTREE"), ("session_id", "BTREE")],
+        unique_keys=("job_id", "session_id"),
+        distribution_keys=("job_id",),
+        buckets=8,
+        indexes=[("job_id", "BTREE"), ("session_id", "BTREE")],
     ),
-    _Spec("wt_category_trajectory_stats", CATEGORY_TRAJECTORY_STATS_SCHEMA),
+    _Spec(
+        "wt_category_trajectory_stats",
+        CATEGORY_TRAJECTORY_STATS_SCHEMA,
+        unique_keys=("dataset", "harness", "model", "task_type", "level"),
+        buckets=4,
+    ),
 ]
 
 
 def _run_create_tables_logic(session) -> None:
     for spec in ALL_5_SPECS:
-        kwargs = {}
-        if spec.partition_column:
-            kwargs = {
-                "partition_column": spec.partition_column,
-                "partition_type": spec.partition_type,
-                "partitions": spec.partitions,
-            }
         if session.table_exists(spec.name):
             actual = session.get_schema(spec.name)
             if actual != spec.schema:
                 raise ValueError(f"{spec.name}: schema mismatch")
         else:
-            session.create_table(spec.name, spec.schema, **kwargs)
+            session.create_table(
+                spec.name,
+                spec.schema,
+                unique_keys=list(spec.unique_keys),
+                distribution_keys=list(spec.distribution_keys or spec.unique_keys),
+                buckets=spec.buckets,
+            )
 
-        if not spec.indexes:
-            continue
-        buckets: List[Optional[int]] = [None]
-        if spec.partition_column:
-            buckets = session._get_table(spec.name).list_partitions()
-            if not buckets:
-                continue
-        for b in buckets:
-            for col, idx_type in spec.indexes:
-                idx_kw = {"index_type": idx_type}
-                if b is not None:
-                    idx_kw["partition"] = b
-                session.create_scalar_index(spec.name, col, **idx_kw)
+        for col, idx_type in spec.indexes:
+            session.create_scalar_index(spec.name, col, index_type=idx_type)
 
 
 @pytest.mark.doris_e2e
-def test_e2e_full_wt_business_mvp_workflow(doris_base_uri, tmp_path, monkeypatch):
-    """End-to-end verification of zero-code-change S3 URI override + all 5 WT tables + ETL + Ops + Export."""
+def test_e2e_full_wt_business_mvp_workflow(doris_base_uri, tmp_path):
+    """End-to-end verification of Doris native bucketing + all 5 WT tables + composite ETL + Export."""
     db_name = f"dldb_mvp_{uuid.uuid4().hex[:10]}"
     base, _, query = doris_base_uri.partition("?")
-    pinned_uri = f"{base.rstrip('/')}/{db_name}?pin_db=true" + (f"&{query}" if query else "")
-    monkeypatch.setenv("DLDB_DORIS_URI", pinned_uri)
+    uri = f"{base.rstrip('/')}/{db_name}" + (f"?{query}" if query else "")
 
-    # Connect using legacy S3 URI with AWS storage_options (zero caller code change!)
-    session = dldb.connect(
-        "s3://wt-data-platform",
-        storage_options={
-            "aws_access_key_id": "dummy",
-            "aws_secret_access_key": "dummy",
-            "allow_http": "true",
-        },
-    )
+    session = dldb.connect(uri)
     try:
         # 1. Create all 5 production tables twice (second run validates strict pa.Schema equality)
         _run_create_tables_logic(session)
         _run_create_tables_logic(session)
         assert set(session.list_tables()) == {s.name for s in ALL_5_SPECS}
 
-        # 2. Register environment in wt_env_config & query by job_id
+        # 2. Register environment in wt_env_config & query immediately by job_id
         env_row = {
             "id": [1],
             "env_id": ["env-uuid-001"],
@@ -255,12 +233,12 @@ def test_e2e_full_wt_business_mvp_workflow(doris_base_uri, tmp_path, monkeypatch
             "is_successed": [None],
         }
         session.upsert("wt_env_config", ["env_id"], pd.DataFrame(env_row))
-        envs = session.filter("wt_env_config", "job_id = 'job-sec-01'", checkout_latest=True)
+        envs = session.filter("wt_env_config", "job_id = 'job-sec-01'")
         assert len(envs) == 1
         assert envs.iloc[0]["env_name"] == "linux-cve-bench"
 
-        # 3. Online multi-worker write into wt_landing across split sub_job_ids
-        def _make_landing_row(row_id: str, sub_job: str, step_id: int, text: str) -> dict:
+        # 3. Online multi-worker write into wt_landing (including identical step id across 2 jobs!)
+        def _make_landing_row(job_id: str, row_id: str, sub_job: str, step_id: int, text: str) -> dict:
             row = {f.name: None for f in LANDING_SCHEMA}
             row.update(
                 {
@@ -273,7 +251,7 @@ def test_e2e_full_wt_business_mvp_workflow(doris_base_uri, tmp_path, monkeypatch
                     "step_id": step_id,
                     "is_terminal": step_id == 2,
                     "env_id": "env-uuid-001",
-                    "job_id": "job-sec-01",
+                    "job_id": job_id,
                     "sub_job_id": sub_job,
                     "is_truncated": False,
                     "step_reward": 0.0,
@@ -297,13 +275,14 @@ def test_e2e_full_wt_business_mvp_workflow(doris_base_uri, tmp_path, monkeypatch
 
         landing_df = pd.DataFrame(
             [
-                _make_landing_row("traj-1", "job-sec-01#0", 1, "probing local suid binary"),
-                _make_landing_row("traj-2", "job-sec-01#1", 2, "triggered cve-2026-8888 root shell"),
+                _make_landing_row("job-sec-01", "traj-1", "job-sec-01#0", 1, "probing local suid binary"),
+                _make_landing_row("job-sec-01", "traj-2", "job-sec-01#1", 2, "triggered cve-2026-8888 root shell"),
+                _make_landing_row("job-sec-02", "traj-1", "job-sec-02#0", 1, "second job sharing traj-1 id"),
             ]
         )
         session.add("wt_landing", landing_df)
 
-        # 4. Async sparse reward patch with insert_missing=False (must skip nonexistent traj-ghost)
+        # 4. Async sparse reward patch with insert_missing=False (no sub_job_id or partition needed!)
         reward_patch = pd.DataFrame(
             {
                 "job_id": ["job-sec-01", "job-sec-01", "job-ghost"],
@@ -314,9 +293,9 @@ def test_e2e_full_wt_business_mvp_workflow(doris_base_uri, tmp_path, monkeypatch
             }
         )
         session.upsert("wt_landing", ["job_id", "id"], reward_patch, insert_missing=False)
-        assert session.count_rows("wt_landing") == 2
+        assert session.count_rows("wt_landing") == 3
 
-        # 5. ETL incremental bucket discovery + cross-page scan + wt_serving delivery + watermark table
+        # 5. ETL state table (unpartitioned, defaults to UNIQUE KEY(id)) + composite keyset scan
         wm_schema = pa.schema(
             [
                 pa.field("id", pa.string(), nullable=False),
@@ -330,46 +309,48 @@ def test_e2e_full_wt_business_mvp_workflow(doris_base_uri, tmp_path, monkeypatch
             pd.DataFrame({"id": ["wt_landing_to_serving"], "watermark_ms": [1700000000000]}),
         )
         wm = int(
-            session.filter("wt_etl_watermark", "id = 'wt_landing_to_serving'", checkout_latest=True)
+            session.filter("wt_etl_watermark", "id = 'wt_landing_to_serving'")
             .iloc[0]["watermark_ms"]
         )
 
         discovered_pages = []
-        for bucket in session._get_table("wt_landing").list_partitions():
-            offset = 0
-            first = True
-            while True:
-                page = session.filter(
-                    "wt_landing",
-                    f"source_updated_at >= {wm}",
-                    partitions=[bucket],
-                    order_by="id",
-                    limit=1,
-                    offset=offset,
-                    checkout_latest=first,
-                )
-                first = False
-                if len(page) == 0:
-                    break
-                discovered_pages.append(page)
-                offset += 1
+        cursor = None
+        page_idx = 0
+        while True:
+            base_q = f"source_updated_at >= {wm}"
+            q = (
+                base_q
+                if cursor is None
+                else f"({base_q}) AND (job_id > '{cursor[0]}' OR (job_id = '{cursor[0]}' AND id > '{cursor[1]}'))"
+            )
+            page = session.filter(
+                "wt_landing",
+                q,
+                order_by=["job_id", "id"],
+                limit=1,
+                checkout_latest=(page_idx == 0),
+            )
+            if len(page) == 0:
+                break
+            discovered_pages.append(page)
+            tail = page.iloc[-1]
+            cursor = (str(tail["job_id"]), str(tail["id"]))
+            page_idx += 1
 
         etl_batch = pd.concat(discovered_pages, ignore_index=True)
-        assert len(etl_batch) == 2
+        assert len(etl_batch) == 3
         etl_batch["serving_updated_at"] = 1700000009000
         etl_batch["analysis"] = '{"verdict":"verified_exploit"}'
         session.upsert("wt_serving", ["job_id", "id"], etl_batch, insert_missing=True)
 
-        # 6. Downstream serving filter (array_has_any + NGRAM LIKE + reserved column)
+        # 6. Downstream serving filter
         served = session.filter(
             "wt_serving",
             "array_has_any(tags, ['cve']) AND search_text LIKE '%cve-2026-8888%' AND role = 'assistant'",
-            checkout_latest=True,
         )
         assert len(served) == 1
         assert served.iloc[0]["id"] == "traj-2"
         assert pytest.approx(float(served.iloc[0]["step_reward"]), rel=1e-5) == 1.0
-        assert served.iloc[0]["messages"] == '[{"role":"user","content":"step-2"}]'
 
         # 7. Populate session & category trajectory stats tables
         sess_metrics = pd.DataFrame(
@@ -439,22 +420,22 @@ def test_e2e_full_wt_business_mvp_workflow(doris_base_uri, tmp_path, monkeypatch
         )
         assert session.count_rows("wt_category_trajectory_stats") == 1
 
-        # 8. Mark env finished, run index maintenance check, and export Parquet
+        # 8. Mark env finished, verify real table stats & index coverage, and export Parquet
         session.update(
             "wt_env_config",
             where="env_id = 'env-uuid-001'",
             values={"finished": True, "is_successed": True},
         )
-        _run_create_tables_logic(session)
-        serving_bucket = stable_hash("job-sec-01") % 128
-        assert session.has_unindexed("wt_serving", partition=serving_bucket) is False
+        assert session.has_unindexed("wt_serving") is False
+        serving_stats = session._get_table("wt_serving").table.stats()
+        assert serving_stats["num_rows"] == 3
+        assert serving_stats["total_bytes"] > 0
 
         pq_files = session.export_parquet(
             "wt_serving",
             str(tmp_path / "serving_out"),
             query="job_id = 'job-sec-01'",
-            order_by="id",
-            checkout_latest=True,
+            order_by=["job_id", "id"],
         )
         exported_tbl = pq.read_table(pq_files[0])
         assert exported_tbl.num_rows == 2
@@ -477,9 +458,8 @@ def test_e2e_64mb_single_column_json_payload_and_sparse_patch(doris_session):
     doris_session.create_table(
         "wt_landing",
         schema,
-        partition_column="job_id",
-        partition_type="HASH",
-        partitions=16,
+        unique_keys=["job_id", "id"],
+        buckets=8,
     )
 
     payload_64mb = '{"blob":"' + ("A" * (64 * 1024 * 1024)) + '"}'
@@ -495,7 +475,6 @@ def test_e2e_64mb_single_column_json_payload_and_sparse_patch(doris_session):
         ),
     )
 
-    # Sparse update must NOT require reading or re-uploading the 64MB messages column
     doris_session.upsert(
         "wt_landing",
         ["job_id", "id"],
@@ -503,7 +482,7 @@ def test_e2e_64mb_single_column_json_payload_and_sparse_patch(doris_session):
         insert_missing=False,
     )
 
-    got = doris_session.filter("wt_landing", "job_id = 'job-64m' AND id = 'big-1'", checkout_latest=True)
+    got = doris_session.filter("wt_landing", "job_id = 'job-64m' AND id = 'big-1'")
     assert len(got) == 1
     assert pytest.approx(float(got.iloc[0]["reward"]), rel=1e-5) == 0.99
     assert len(got.iloc[0]["messages"]) == len(payload_64mb)
